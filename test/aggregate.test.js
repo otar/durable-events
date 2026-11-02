@@ -169,9 +169,47 @@ describe('EventStore', () => {
         const noteUlid = ulid();
         await (await NoteAggregateRoot.load(noteUlid)).add('One').add('Two').save();
 
-        expect(await env.EVENT_STORE.getByName(noteUlid).load(noteUlid)).toHaveLength(2);
-        expect(await env.EVENT_STORE.getByName('global').load(noteUlid)).toEqual([]);
+        expect((await env.EVENT_STORE.getByName(noteUlid).load(noteUlid)).rows).toHaveLength(2);
+        expect((await env.EVENT_STORE.getByName('global').load(noteUlid)).rows).toEqual([]);
         expect((await NoteAggregateRoot.load(noteUlid)).notes).toEqual(['One', 'Two']);
+    });
+
+    it('uses the event store that store() names', async () => {
+        const userUlid = ulid();
+        const user = await UserAggregateRoot.store('tenant-1').load(userUlid);
+        await user.create('otar@example.com', 'hash').save();
+        await user.markActive().save();
+
+        expect((await env.EVENT_STORE.getByName('tenant-1').load(userUlid)).rows).toHaveLength(2);
+        expect((await env.EVENT_STORE.getByName('global').load(userUlid)).rows).toEqual([]);
+        expect((await UserAggregateRoot.store('tenant-1').load(userUlid)).active).toBe(true);
+        expect((await UserAggregateRoot.load(userUlid)).version).toBe(0);
+        expect(() => UserAggregateRoot.store('')).toThrow('store() needs a name');
+    });
+
+    it('loads an aggregate of more than 32 MiB in pages', async () => {
+        const notes = await NoteAggregateRoot.load(ulid());
+        const text = 'x'.repeat(1_800_000);
+
+        // Two save() calls, because one RPC call can have a maximum of 32 MiB.
+        for (let save = 0; save < 2; save++) {
+            for (let i = 0; i < 10; i++) {
+                notes.add(text);
+            }
+
+            await notes.save();
+        }
+
+        const firstPage = await env.EVENT_STORE.getByName(notes.ulid).load(notes.ulid);
+        expect(firstPage.complete).toBe(false);
+        expect(firstPage.rows).toHaveLength(4);
+
+        const loaded = await NoteAggregateRoot.load(notes.ulid);
+        expect(loaded.version).toBe(20);
+        expect(loaded.notes.every((note) => note === text)).toBe(true);
+
+        await loaded.add('One more').save();
+        expect((await NoteAggregateRoot.load(notes.ulid)).version).toBe(21);
     });
 
     it('accepts a retry of an append() after a lost response', async () => {
@@ -181,7 +219,7 @@ describe('EventStore', () => {
 
         expect(await store.append('UserAggregateRoot', aggregateUlid, 0, [event])).toEqual({ stored: true, lastVersion: 1 });
         expect(await store.append('UserAggregateRoot', aggregateUlid, 0, [event])).toEqual({ stored: true, lastVersion: 1 });
-        expect(await store.load(aggregateUlid)).toHaveLength(1);
+        expect((await store.load(aggregateUlid)).rows).toHaveLength(1);
 
         const otherEvent = { ...event, eventUlid: ulid() };
         expect(await store.append('UserAggregateRoot', aggregateUlid, 0, [otherEvent])).toEqual({ stored: false, lastVersion: 1 });

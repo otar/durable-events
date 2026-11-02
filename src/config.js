@@ -106,9 +106,23 @@ export async function eventClass(name) {
 }
 
 /**
- * Returns the Durable Object stub that keeps the events of one aggregate.
+ * Returns the name of the event store instance, if the code does not give one with store().
  */
-export function eventStore(aggregateClass, aggregateUlid) {
+export function defaultStoreName(aggregateClass, aggregateUlid) {
+    switch (aggregateClass.defaultStore) {
+        case 'global':
+            return 'global';
+        case 'per-aggregate':
+            return aggregateUlid;
+        default:
+            throw new Error(`durable-events: ${aggregateClass.name}.defaultStore must be 'global' or 'per-aggregate'.`);
+    }
+}
+
+/**
+ * Returns the Durable Object stub of an event store instance.
+ */
+export function eventStore(aggregateClass, name) {
     const bindingName = aggregateClass.binding ?? config.binding;
     const namespace = env[bindingName];
 
@@ -116,14 +130,7 @@ export function eventStore(aggregateClass, aggregateUlid) {
         throw new Error(`durable-events: there is no Durable Object binding ${bindingName}. Add it to the Wrangler configuration.`);
     }
 
-    switch (aggregateClass.store) {
-        case 'global':
-            return namespace.getByName('global');
-        case 'per-aggregate':
-            return namespace.getByName(aggregateUlid);
-        default:
-            throw new Error(`durable-events: ${aggregateClass.name}.store must be 'global' or 'per-aggregate'.`);
-    }
+    return namespace.getByName(name);
 }
 
 function checkEventClass(eventClass, name, file, hint = '') {

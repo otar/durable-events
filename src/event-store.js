@@ -14,24 +14,45 @@ const SCHEMA = `
     )
 `;
 
+// One RPC result can have a maximum of 32 MiB. A page of load() stays far below it.
+const PAGE_BYTES = 16 * 1024 * 1024;
+
 /**
  * The Durable Object that keeps the events. Export it from your Worker entry.
  */
 export class EventStore extends DurableObject {
     #hasTable = false;
 
-    load(aggregateUlid) {
+    /**
+     * Returns one page of the events after a version. If complete is false, ask for the next page.
+     */
+    load(aggregateUlid, afterVersion = 0) {
         // A load() of an unknown aggregate must not store anything, thus only append() makes the table.
         if (!this.#tableExists()) {
-            return [];
+            return { rows: [], complete: true };
         }
 
-        return this.ctx.storage.sql
-            .exec(
-                'SELECT event_ulid, aggregate_type, version, type, payload, created_at FROM events WHERE aggregate_ulid = ? ORDER BY version',
-                aggregateUlid,
-            )
-            .toArray();
+        const cursor = this.ctx.storage.sql.exec(
+            'SELECT event_ulid, aggregate_type, version, type, payload, created_at FROM events WHERE aggregate_ulid = ? AND version > ? ORDER BY version',
+            aggregateUlid,
+            afterVersion,
+        );
+
+        const rows = [];
+        let bytes = 0;
+
+        for (const row of cursor) {
+            // RPC can send a string as UTF-16: 2 bytes for each character. 1 KB is for the other columns.
+            bytes += 2 * row.payload.length + 1024;
+
+            if (rows.length > 0 && bytes > PAGE_BYTES) {
+                return { rows, complete: false };
+            }
+
+            rows.push(row);
+        }
+
+        return { rows, complete: true };
     }
 
     append(aggregateType, aggregateUlid, expectedVersion, events) {

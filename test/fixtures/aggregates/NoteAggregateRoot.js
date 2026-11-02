@@ -2,7 +2,7 @@ import { AggregateRoot } from '../../../src/index.js';
 import NoteAdded from '../events/NoteAdded.js';
 
 export default class NoteAggregateRoot extends AggregateRoot {
-    static store = 'per-aggregate';
+    static defaultStore = 'per-aggregate';
 
     notes = [];
 
