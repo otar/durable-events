@@ -8,6 +8,7 @@ const SCHEMA = `
         aggregate_ulid TEXT    NOT NULL,
         version        INTEGER NOT NULL,
         type           TEXT    NOT NULL,
+        schema_version INTEGER NOT NULL DEFAULT 1,
         payload        TEXT    NOT NULL,
         created_at     TEXT    NOT NULL,
         UNIQUE (aggregate_ulid, version)
@@ -33,7 +34,7 @@ export class EventStore extends DurableObject {
         }
 
         const cursor = this.ctx.storage.sql.exec(
-            'SELECT event_ulid, aggregate_type, version, type, payload, created_at FROM events WHERE aggregate_ulid = ? AND version > ? ORDER BY version',
+            'SELECT event_ulid, aggregate_type, version, type, schema_version, payload, created_at FROM events WHERE aggregate_ulid = ? AND version > ? ORDER BY version',
             aggregateUlid,
             afterVersion,
         );
@@ -84,12 +85,13 @@ export class EventStore extends DurableObject {
 
             for (const event of events) {
                 sql.exec(
-                    'INSERT INTO events (event_ulid, aggregate_type, aggregate_ulid, version, type, payload, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+                    'INSERT INTO events (event_ulid, aggregate_type, aggregate_ulid, version, type, schema_version, payload, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
                     event.eventUlid,
                     aggregateType,
                     aggregateUlid,
                     event.version,
                     event.type,
+                    event.schemaVersion,
                     event.payload,
                     event.createdAt,
                 );
@@ -100,9 +102,15 @@ export class EventStore extends DurableObject {
     }
 
     #tableExists() {
-        this.#hasTable ||= this.ctx.storage.sql
-            .exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'events'")
-            .toArray().length > 0;
+        if (!this.#hasTable) {
+            const sql = this.ctx.storage.sql;
+            this.#hasTable = sql.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'events'").toArray().length > 0;
+
+            // A table of version 0.1 has no schema_version column. Its events have schema version 1.
+            if (this.#hasTable && !sql.exec('PRAGMA table_info(events)').toArray().some((column) => column.name === 'schema_version')) {
+                sql.exec('ALTER TABLE events ADD COLUMN schema_version INTEGER NOT NULL DEFAULT 1');
+            }
+        }
 
         return this.#hasTable;
     }

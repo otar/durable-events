@@ -1,6 +1,6 @@
 import { config, defaultStoreName, eventClass, eventName, eventStore } from './config.js';
 import { ConcurrencyError, ConsumerError } from './errors.js';
-import { payloadOf, rebuild, seal } from './events.js';
+import { payloadOf, rebuild, schemaVersion, seal } from './events.js';
 import { isUlid, ulid } from './ulid.js';
 
 // Cloudflare allows 2 MB for one SQLite row. Local workerd does not apply this
@@ -22,6 +22,9 @@ export class AggregateRoot {
 
     /** Name of the Durable Object binding. The default comes from configure(). */
     static binding = undefined;
+
+    /** Earlier names of the class. Stored events with these names load as this class. */
+    static formerNames = [];
 
     #ulid = null;
     #storeName = null;
@@ -69,11 +72,11 @@ export class AggregateRoot {
             page = await store.load(aggregateUlid, aggregate.#version);
 
             for (const row of page.rows) {
-                if (row.aggregate_type !== AggregateClass.name) {
+                if (row.aggregate_type !== AggregateClass.name && !AggregateClass.formerNames.includes(row.aggregate_type)) {
                     throw new Error(`durable-events: ${aggregateUlid} is a ${row.aggregate_type}, not a ${AggregateClass.name}.`);
                 }
 
-                aggregate.#apply(rebuild(await eventClass(row.type), row, aggregateUlid));
+                aggregate.#apply(rebuild(await eventClass(row.type), row, AggregateClass.name, aggregateUlid));
             }
         } while (!page.complete);
 
@@ -116,7 +119,7 @@ export class AggregateRoot {
         });
 
         this.#apply(event);
-        this.#newEvents.push({ event, payload });
+        this.#newEvents.push({ event, payload, schemaVersion: schemaVersion(event.constructor) });
 
         return this;
     }
@@ -163,10 +166,11 @@ export class AggregateRoot {
             this.constructor.name,
             this.#ulid,
             this.#storedVersion,
-            newEvents.map(({ event, payload }) => ({
+            newEvents.map(({ event, payload, schemaVersion }) => ({
                 eventUlid: event.meta.eventUlid,
                 version: event.meta.version,
                 type: event.meta.type,
+                schemaVersion,
                 payload,
                 createdAt: event.meta.createdAt,
             })),

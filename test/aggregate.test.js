@@ -215,7 +215,7 @@ describe('EventStore', () => {
     it('accepts a retry of an append() after a lost response', async () => {
         const store = env.EVENT_STORE.getByName('global');
         const aggregateUlid = ulid();
-        const event = { eventUlid: ulid(), version: 1, type: 'UserCreated', payload: '{}', createdAt: new Date().toISOString() };
+        const event = { eventUlid: ulid(), version: 1, type: 'UserCreated', schemaVersion: 1, payload: '{}', createdAt: new Date().toISOString() };
 
         expect(await store.append('UserAggregateRoot', aggregateUlid, 0, [event])).toEqual({ stored: true, lastVersion: 1 });
         expect(await store.append('UserAggregateRoot', aggregateUlid, 0, [event])).toEqual({ stored: true, lastVersion: 1 });
