@@ -310,8 +310,8 @@ export default class UserCreated {
     // Each function changes a stored payload by one version.
     // Add new functions only at the end. Do not remove or reorder them.
     static upcasters = [
-        (payload) => ({ ...payload, locale: 'en' }),                     // version 1 to 2
-        ({ email, ...payload }) => ({ ...payload, emailAddress: email }), // version 2 to 3
+        (payload) => ({ locale: 'en', ...payload }),                     // version 1 to 2
+        ({ email, ...payload }) => ({ emailAddress: email, ...payload }), // version 2 to 3
     ];
 }
 ```
@@ -320,7 +320,9 @@ export default class UserCreated {
 - `recordThat()` stores the current version with each event, in the `schema_version` column.
 - Before `load()` makes the event object, it runs only the steps that the stored version does not have. Thus `applyEvents()` always gets the current shape.
 - Consumers get only new events, thus they never see an old shape.
-- An upcaster must be sync, and it must return a plain object with JSON values.
+- An upcaster must be sync, and it must return a plain object with JSON values. The library gives the event a copy of the result.
+- Put `...payload` last. Then a value that the stored event has already wins, and a step is correct also for an event that has the new shape already.
+- `upcasters` and `formerNames` belong to the class itself. A subclass does not get them.
 - If a stored version is higher than the current version, `load()` throws an error. This occurs if someone removed an upcaster.
 
 This design follows the research of section 11: all libraries upcast on read, and none changes the stored events.

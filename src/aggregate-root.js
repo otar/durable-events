@@ -1,4 +1,4 @@
-import { config, defaultStoreName, eventClass, eventName, eventStore } from './config.js';
+import { checkFormerNames, config, defaultStoreName, eventClass, eventName, eventStore } from './config.js';
 import { ConcurrencyError, ConsumerError } from './errors.js';
 import { payloadOf, rebuild, schemaVersion, seal } from './events.js';
 import { isUlid, ulid } from './ulid.js';
@@ -23,8 +23,8 @@ export class AggregateRoot {
     /** Name of the Durable Object binding. The default comes from configure(). */
     static binding = undefined;
 
-    /** Earlier names of the class. Stored events with these names load as this class. */
-    static formerNames = [];
+    // A subclass can have static formerNames: the earlier names of the class.
+    // Stored events with these names load as the class. A subclass of it does not get them.
 
     #ulid = null;
     #storeName = null;
@@ -65,6 +65,7 @@ export class AggregateRoot {
         aggregate.#storeName = name ?? defaultStoreName(AggregateClass, aggregateUlid);
 
         const store = eventStore(AggregateClass, aggregate.#storeName);
+        const formerNames = checkFormerNames(AggregateClass);
         let page;
 
         // The event store sends the events in pages, because one RPC result can have a maximum of 32 MiB.
@@ -72,7 +73,7 @@ export class AggregateRoot {
             page = await store.load(aggregateUlid, aggregate.#version);
 
             for (const row of page.rows) {
-                if (row.aggregate_type !== AggregateClass.name && !AggregateClass.formerNames.includes(row.aggregate_type)) {
+                if (row.aggregate_type !== AggregateClass.name && !formerNames.includes(row.aggregate_type)) {
                     throw new Error(`durable-events: ${aggregateUlid} is a ${row.aggregate_type}, not a ${AggregateClass.name}.`);
                 }
 

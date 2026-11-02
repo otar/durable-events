@@ -91,7 +91,8 @@ export class EventStore extends DurableObject {
                     aggregateUlid,
                     event.version,
                     event.type,
-                    event.schemaVersion,
+                    // A caller of version 0.1 sends no schema version. It has no upcasters, thus version 1 is correct.
+                    event.schemaVersion ?? 1,
                     event.payload,
                     event.createdAt,
                 );

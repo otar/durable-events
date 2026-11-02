@@ -99,10 +99,10 @@ export default class UserCreated {
     // Add new functions only at the end. Do not remove or reorder them.
     static upcasters = [
         // Version 1 to 2: a new property, with a value for the old events.
-        (payload) => ({ ...payload, locale: 'en' }),
+        (payload) => ({ locale: 'en', ...payload }),
 
         // Version 2 to 3: a renamed property.
-        ({ email, ...payload }) => ({ ...payload, emailAddress: email }),
+        ({ email, ...payload }) => ({ emailAddress: email, ...payload }),
     ];
 
     constructor(emailAddress, passwordHash, locale) {
@@ -114,6 +114,8 @@ export default class UserCreated {
 ```
 
 The current version of an event class is the number of its upcasters plus 1. The event store keeps this version with each event, and `load()` runs only the missing steps. An upcaster must be sync, and it must return a plain object.
+
+Put `...payload` last. Then a value that the stored event has already wins. This keeps a step correct also for an event that has the new shape already, for example an event from before you added the upcaster.
 
 `load()` does not run the constructor. Thus a default value in the constructor does not apply to old events. Use an upcaster.
 

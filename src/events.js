@@ -27,10 +27,17 @@ export function seal(event, meta) {
 }
 
 /**
+ * Returns a static array of the class itself, not of a parent class: upcasters or formerNames.
+ */
+export function ownList(someClass, name) {
+    return Object.hasOwn(someClass, name) ? someClass[name] : [];
+}
+
+/**
  * Returns the schema version of new events of a class: 1, plus 1 for each upcaster.
  */
 export function schemaVersion(eventClass) {
-    return (eventClass.upcasters?.length ?? 0) + 1;
+    return ownList(eventClass, 'upcasters').length + 1;
 }
 
 /**
@@ -57,7 +64,7 @@ export function rebuild(eventClass, row, aggregateType, aggregateUlid) {
  * Runs the upcasters that the stored payload does not have yet, in order.
  */
 function upcast(eventClass, row, payload) {
-    const upcasters = eventClass.upcasters ?? [];
+    const upcasters = ownList(eventClass, 'upcasters');
 
     if (row.schema_version > upcasters.length + 1) {
         throw new Error(
@@ -79,6 +86,9 @@ function upcast(eventClass, row, payload) {
 
     if (steps.length > 0) {
         checkJson(payload, `${eventClass.name} (after its upcasters)`);
+
+        // A copy: an upcaster can return an object that other code also uses, and the event gets frozen.
+        payload = JSON.parse(JSON.stringify(payload));
     }
 
     return payload;

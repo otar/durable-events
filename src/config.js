@@ -1,5 +1,6 @@
 import { env } from 'cloudflare:workers';
 import { EventConsumer } from './event-consumer.js';
+import { ownList } from './events.js';
 
 export const config = {
     binding: 'EVENT_STORE',
@@ -141,7 +142,7 @@ function eventMap(events) {
 
     // A stored event with a former name loads as the renamed class.
     for (const eventClass of [...map.values()]) {
-        for (const formerName of eventClass.formerNames ?? []) {
+        for (const formerName of ownList(eventClass, 'formerNames')) {
             if (map.has(formerName)) {
                 throw new Error(`durable-events: ${eventClass.name}.formerNames has ${formerName}, but another event uses this name.`);
             }
@@ -158,13 +159,24 @@ function checkEventClass(eventClass, name, file, hint = '') {
         throw new Error(`durable-events: the file of ${file} must have one class, named ${name}, as its default export.${hint}`);
     }
 
-    const { upcasters = [], formerNames = [] } = eventClass;
+    const upcasters = ownList(eventClass, 'upcasters');
 
     if (!Array.isArray(upcasters) || !upcasters.every((upcaster) => typeof upcaster === 'function')) {
         throw new Error(`durable-events: ${name}.upcasters must be an array of functions.`);
     }
 
+    checkFormerNames(eventClass);
+}
+
+/**
+ * Checks the static formerNames of an event class or an aggregate class, and returns them.
+ */
+export function checkFormerNames(someClass) {
+    const formerNames = ownList(someClass, 'formerNames');
+
     if (!Array.isArray(formerNames) || !formerNames.every((formerName) => typeof formerName === 'string' && formerName !== '')) {
-        throw new Error(`durable-events: ${name}.formerNames must be an array of class names.`);
+        throw new Error(`durable-events: ${someClass.name}.formerNames must be an array of class names.`);
     }
+
+    return formerNames;
 }

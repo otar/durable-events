@@ -35,6 +35,30 @@ describe('Upcasters', () => {
         ]);
     });
 
+    it('keep a value that the stored event has already', async () => {
+        const listUlid = ulid();
+        await globalStore().append('TaskListAggregateRoot', listUlid, 0, [storedEvent(1, 'TaskAdded', { title: 'Old', priority: 'high' }, 1)]);
+
+        expect((await TaskListAggregateRoot.load(listUlid)).tasks).toEqual([{ name: 'Old', priority: 'high' }]);
+    });
+
+    it('give the event its own copy of the result', async () => {
+        const defaultTags = ['home'];
+
+        class NoteTagged {
+            static upcasters = [(payload) => ({ tags: defaultTags, ...payload })];
+        }
+
+        class NoteBookAggregateRoot extends AggregateRoot {}
+
+        configure({ events: { './events/NoteTagged.js': NoteTagged } });
+        const aggregateUlid = ulid();
+        await globalStore().append('NoteBookAggregateRoot', aggregateUlid, 0, [storedEvent(1, 'NoteTagged', {}, 1)]);
+        await NoteBookAggregateRoot.load(aggregateUlid);
+
+        expect(Object.isFrozen(defaultTags)).toBe(false);
+    });
+
     it('store new events with the current schema version', async () => {
         const list = await TaskListAggregateRoot.load(ulid());
         await list.add('Write tests').save();
@@ -82,9 +106,38 @@ describe('Former names', () => {
         await list.add('Two').save();
         expect((await TaskListAggregateRoot.load(listUlid)).tasks).toEqual([{ name: 'Two', priority: 'normal' }]);
     });
+
+    it('belong to the class itself, not to a subclass', async () => {
+        class TaskArchived extends TaskRemoved {}
+
+        const events = import.meta.glob('./fixtures/events/*.js', { eager: true, import: 'default' });
+        expect(() => configure({ events: { ...events, './events/TaskArchived.js': TaskArchived } })).not.toThrow();
+
+        class SpecialTaskListAggregateRoot extends TaskListAggregateRoot {}
+
+        const listUlid = ulid();
+        await globalStore().append('TodoListAggregateRoot', listUlid, 0, [storedEvent(1, 'TaskAdded', { name: 'One' }, 3)]);
+        await expect(SpecialTaskListAggregateRoot.load(listUlid)).rejects.toThrow('is a TodoListAggregateRoot, not a SpecialTaskListAggregateRoot');
+    });
+
+    it('must be an array for an aggregate class', async () => {
+        class OtherListAggregateRoot extends AggregateRoot {
+            static formerNames = 'TodoListAggregateRoot';
+        }
+
+        await expect(OtherListAggregateRoot.load(ulid())).rejects.toThrow('OtherListAggregateRoot.formerNames must be an array of class names');
+    });
 });
 
 describe('EventStore', () => {
+    it('accepts an append() without a schema version from a caller of version 0.1', async () => {
+        const listUlid = ulid();
+        const { schemaVersion, ...event } = storedEvent(1, 'TaskAdded', { title: 'Old' }, 1);
+        await globalStore().append('TaskListAggregateRoot', listUlid, 0, [event]);
+
+        expect((await globalStore().load(listUlid)).rows[0].schema_version).toBe(schemaVersion);
+    });
+
     it('adds the schema_version column to a table of version 0.1', async () => {
         const storeName = 'table-of-version-0.1';
         const listUlid = ulid();
