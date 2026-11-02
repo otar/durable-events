@@ -1,0 +1,198 @@
+import { runInDurableObject } from 'cloudflare:test';
+import { env } from 'cloudflare:workers';
+import { beforeEach, describe, expect, it } from 'vitest';
+import { AggregateRoot, ConcurrencyError, ConsumerError, configure, ulid } from '../src/index.js';
+import NoteAggregateRoot from './fixtures/aggregates/NoteAggregateRoot.js';
+import UserAggregateRoot from './fixtures/aggregates/UserAggregateRoot.js';
+import { received } from './fixtures/consumers/RecordingConsumer.js';
+import UserCreated from './fixtures/events/UserCreated.js';
+
+beforeEach(() => {
+    configure({
+        events: import.meta.glob('./fixtures/events/*.js', { eager: true, import: 'default' }),
+        consumers: import.meta.glob('./fixtures/consumers/*.js', { eager: true, import: 'default' }),
+    });
+    received.length = 0;
+});
+
+describe('AggregateRoot', () => {
+    it('records, saves, and loads events', async () => {
+        const userUlid = ulid();
+        const user = await UserAggregateRoot.load(userUlid);
+        expect(user.version).toBe(0);
+
+        await user.create('otar@example.com', 'hash').markActive().save();
+        expect(received.map((event) => event.meta.type)).toEqual(['UserCreated', 'UserMarkedActive']);
+        expect(received.map((event) => event.meta.version)).toEqual([1, 2]);
+
+        const loaded = await UserAggregateRoot.load(userUlid);
+        expect(loaded.ulid).toBe(userUlid);
+        expect(loaded.version).toBe(2);
+        expect(loaded.email).toBe('otar@example.com');
+        expect(loaded.active).toBe(true);
+        expect(loaded.history[0]).toBeInstanceOf(UserCreated);
+        expect(loaded.history.map((event) => event.meta)).toEqual(received.map((event) => event.meta));
+        expect(received).toHaveLength(2);
+    });
+
+    it('applies the rules of the aggregate', async () => {
+        const user = await UserAggregateRoot.load(ulid());
+        expect(() => user.markActive()).toThrow('The user does not exist.');
+
+        user.create('otar@example.com', 'hash');
+        expect(() => user.create('otar@example.com', 'hash')).toThrow('The user exists already.');
+        expect(user.version).toBe(1);
+    });
+
+    it('throws a ConcurrencyError, and keeps the new events', async () => {
+        const userUlid = ulid();
+        await (await UserAggregateRoot.load(userUlid)).create('otar@example.com', 'hash').save();
+
+        const first = await UserAggregateRoot.load(userUlid);
+        const second = await UserAggregateRoot.load(userUlid);
+        await first.markActive().save();
+        second.markActive();
+
+        await expect(second.save()).rejects.toBeInstanceOf(ConcurrencyError);
+        await expect(second.save()).rejects.toBeInstanceOf(ConcurrencyError);
+        expect((await UserAggregateRoot.load(userUlid)).version).toBe(2);
+    });
+
+    it('keeps an event that recordThat() adds while save() runs', async () => {
+        const userUlid = ulid();
+        const user = await UserAggregateRoot.load(userUlid);
+
+        const saving = user.create('otar@example.com', 'hash').save();
+
+        // Wait until save() calls the event store. The call needs I/O, thus it is still open.
+        for (let i = 0; i < 20; i++) {
+            await null;
+        }
+
+        user.markActive();
+        await saving;
+        await user.save();
+
+        const loaded = await UserAggregateRoot.load(userUlid);
+        expect(loaded.version).toBe(2);
+        expect(loaded.active).toBe(true);
+    });
+
+    it('allows one save() at a time for one aggregate', async () => {
+        const user = await UserAggregateRoot.load(ulid());
+        const saving = user.create('otar@example.com', 'hash').save();
+
+        await expect(user.save()).rejects.toThrow('save() runs already');
+        await saving;
+        expect((await UserAggregateRoot.load(user.ulid)).version).toBe(1);
+    });
+
+    it('throws a ConsumerError, and keeps the stored events', async () => {
+        const userUlid = ulid();
+        const user = await UserAggregateRoot.load(userUlid);
+        const error = await user.create('fail@example.com', 'hash').markActive().save().catch((caught) => caught);
+
+        expect(error).toBeInstanceOf(ConsumerError);
+        expect(error.consumer).toBe('FailingConsumer');
+        expect(error.event.meta.type).toBe('UserCreated');
+        expect(error.cause.message).toBe('Consumer failure for the test.');
+        expect(received).toEqual([]);
+        expect((await UserAggregateRoot.load(userUlid)).version).toBe(2);
+
+        await user.save();
+        expect(received).toEqual([]);
+    });
+
+    it('rejects events that are not valid', async () => {
+        const user = await UserAggregateRoot.load(ulid());
+        expect(() => user.recordThat(new UserCreated(new Date(), 'hash'))).toThrow('UserCreated.email is not a JSON value');
+        expect(() => user.recordThat(new UserCreated('otar@example.com'))).toThrow('UserCreated.passwordHash is not a JSON value');
+        expect(() => user.recordThat(new UserCreated([, 'a'], 'hash'))).toThrow('UserCreated.email[0] is not a JSON value');
+
+        class UserDeleted {}
+        expect(() => user.recordThat(new UserDeleted())).toThrow('UserDeleted is not an event class');
+
+        const event = new UserCreated('otar@example.com', 'hash');
+        user.recordThat(event);
+        expect(() => user.recordThat(event)).toThrow('"meta" is reserved');
+        expect(user.version).toBe(1);
+    });
+
+    it('freezes events, and keeps the metadata out of the payload', async () => {
+        const notes = await NoteAggregateRoot.load(ulid());
+        await notes.add('Buy milk', Object.freeze([{ name: 'home' }])).save();
+
+        const [event] = received;
+        expect(Object.isFrozen(event)).toBe(true);
+        expect(Object.isFrozen(event.tags)).toBe(true);
+        expect(Object.isFrozen(event.tags[0])).toBe(true);
+        expect(JSON.parse(JSON.stringify(event))).toEqual({ text: 'Buy milk', tags: [{ name: 'home' }] });
+        expect(event.meta).toMatchObject({
+            type: 'NoteAdded',
+            aggregateType: 'NoteAggregateRoot',
+            aggregateUlid: notes.ulid,
+            version: 1,
+        });
+    });
+
+    it('rejects a ULID that is not valid, and an aggregate from new', async () => {
+        await expect(UserAggregateRoot.load('01m6dph31jq5fh3fpgsx0ykf5x')).rejects.toThrow('is not a valid ULID');
+        expect(() => new UserAggregateRoot().create('otar@example.com', 'hash')).toThrow('make an aggregate with load()');
+    });
+
+    it('rejects an async applyEvents()', async () => {
+        class AsyncAggregateRoot extends AggregateRoot {
+            async applyEvents() {}
+        }
+
+        const aggregate = await AsyncAggregateRoot.load(ulid());
+        expect(() => aggregate.recordThat(new UserCreated('otar@example.com', 'hash'))).toThrow('must be sync');
+    });
+
+    it('rejects a payload that is too large, and stores nothing', async () => {
+        const notes = await NoteAggregateRoot.load(ulid());
+        await expect(notes.add('x'.repeat(2_000_000)).save()).rejects.toThrow('The maximum is');
+        expect((await NoteAggregateRoot.load(notes.ulid)).version).toBe(0);
+    });
+
+    it('loads an aggregate only with its own class', async () => {
+        class OtherAggregateRoot extends AggregateRoot {}
+
+        const userUlid = ulid();
+        await (await UserAggregateRoot.load(userUlid)).create('otar@example.com', 'hash').save();
+        await expect(OtherAggregateRoot.load(userUlid)).rejects.toThrow('is a UserAggregateRoot, not a OtherAggregateRoot');
+    });
+});
+
+describe('EventStore', () => {
+    it('keeps the events of a per-aggregate class in its own instance', async () => {
+        const noteUlid = ulid();
+        await (await NoteAggregateRoot.load(noteUlid)).add('One').add('Two').save();
+
+        expect(await env.EVENT_STORE.getByName(noteUlid).load(noteUlid)).toHaveLength(2);
+        expect(await env.EVENT_STORE.getByName('global').load(noteUlid)).toEqual([]);
+        expect((await NoteAggregateRoot.load(noteUlid)).notes).toEqual(['One', 'Two']);
+    });
+
+    it('accepts a retry of an append() after a lost response', async () => {
+        const store = env.EVENT_STORE.getByName('global');
+        const aggregateUlid = ulid();
+        const event = { eventUlid: ulid(), version: 1, type: 'UserCreated', payload: '{}', createdAt: new Date().toISOString() };
+
+        expect(await store.append('UserAggregateRoot', aggregateUlid, 0, [event])).toEqual({ stored: true, lastVersion: 1 });
+        expect(await store.append('UserAggregateRoot', aggregateUlid, 0, [event])).toEqual({ stored: true, lastVersion: 1 });
+        expect(await store.load(aggregateUlid)).toHaveLength(1);
+
+        const otherEvent = { ...event, eventUlid: ulid() };
+        expect(await store.append('UserAggregateRoot', aggregateUlid, 0, [otherEvent])).toEqual({ stored: false, lastVersion: 1 });
+    });
+
+    it('stores nothing for a load() of an unknown aggregate', async () => {
+        const noteUlid = ulid();
+        await NoteAggregateRoot.load(noteUlid);
+
+        const tables = await runInDurableObject(env.EVENT_STORE.getByName(noteUlid), (instance, state) =>
+            state.storage.sql.exec("SELECT name FROM sqlite_master WHERE type = 'table'").toArray());
+        expect(tables).toEqual([]);
+    });
+});

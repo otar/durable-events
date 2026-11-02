@@ -1,0 +1,177 @@
+import { config, eventClass, eventName, eventStore } from './config.js';
+import { ConcurrencyError, ConsumerError } from './errors.js';
+import { payloadOf, rebuild, seal } from './events.js';
+import { isUlid, ulid } from './ulid.js';
+
+// Cloudflare allows 2 MB for one SQLite row. Local workerd does not apply this
+// limit, thus the library checks it. The rest of the row needs some room.
+// (The runtime itself stops an RPC call of more than 32 MiB, before the call.)
+const MAX_PAYLOAD_BYTES = 1_900_000;
+
+const encoder = new TextEncoder();
+
+/**
+ * Base class for aggregates. Make an aggregate only with load().
+ */
+export class AggregateRoot {
+    /** 'global': one event store for all aggregates. 'per-aggregate': one event store for each aggregate. */
+    static store = 'global';
+
+    /** Name of the Durable Object binding. The default comes from configure(). */
+    static binding = undefined;
+
+    #ulid = null;
+    #version = 0;
+    #storedVersion = 0;
+    #newEvents = [];
+    #saving = false;
+
+    /**
+     * Loads all events of an aggregate, and calls applyEvents() for each event.
+     */
+    static async load(aggregateUlid) {
+        if (!isUlid(aggregateUlid)) {
+            throw new Error(`durable-events: "${aggregateUlid}" is not a valid ULID.`);
+        }
+
+        const aggregate = new this();
+        aggregate.#ulid = aggregateUlid;
+
+        const rows = await eventStore(this, aggregateUlid).load(aggregateUlid);
+
+        for (const row of rows) {
+            if (row.aggregate_type !== this.name) {
+                throw new Error(`durable-events: ${aggregateUlid} is a ${row.aggregate_type}, not a ${this.name}.`);
+            }
+
+            aggregate.#apply(rebuild(await eventClass(row.type), row, aggregateUlid));
+        }
+
+        aggregate.#storedVersion = aggregate.#version;
+
+        return aggregate;
+    }
+
+    get ulid() {
+        return this.#ulid;
+    }
+
+    get version() {
+        return this.#version;
+    }
+
+    /**
+     * Changes the state for one event. Write this method in your aggregate.
+     */
+    applyEvents(event) {}
+
+    /**
+     * Adds the metadata to the event, applies it, and adds it to the new events.
+     */
+    recordThat(event) {
+        if (this.#ulid === null) {
+            throw new Error('durable-events: make an aggregate with load(), not with new.');
+        }
+
+        const type = eventName(event);
+        const payload = JSON.stringify(payloadOf(event));
+
+        seal(event, {
+            eventUlid: ulid(),
+            type,
+            aggregateType: this.constructor.name,
+            aggregateUlid: this.#ulid,
+            version: this.#version + 1,
+            createdAt: new Date().toISOString(),
+        });
+
+        this.#apply(event);
+        this.#newEvents.push({ event, payload });
+
+        return this;
+    }
+
+    /**
+     * Stores the new events, then calls each consumer for each new event.
+     */
+    async save() {
+        if (this.#saving) {
+            throw new Error('durable-events: save() runs already for this aggregate. Wait for it first.');
+        }
+
+        this.#saving = true;
+
+        try {
+            return await this.#save();
+        } finally {
+            this.#saving = false;
+        }
+    }
+
+    async #save() {
+        // A copy: recordThat() can add events while the event store call runs.
+        const newEvents = this.#newEvents.slice();
+
+        if (newEvents.length === 0) {
+            return this;
+        }
+
+        for (const { event, payload } of newEvents) {
+            const bytes = encoder.encode(payload).length;
+
+            if (bytes > MAX_PAYLOAD_BYTES) {
+                throw new Error(`durable-events: the payload of ${event.meta.type} has ${bytes} bytes. The maximum is ${MAX_PAYLOAD_BYTES}.`);
+            }
+
+            // Makes sure that load() can find the class of each event later.
+            if (await eventClass(event.meta.type) !== event.constructor) {
+                throw new Error(`durable-events: ${event.meta.type} is not the event class from the events folder.`);
+            }
+        }
+
+        const result = await eventStore(this.constructor, this.#ulid).append(
+            this.constructor.name,
+            this.#ulid,
+            this.#storedVersion,
+            newEvents.map(({ event, payload }) => ({
+                eventUlid: event.meta.eventUlid,
+                version: event.meta.version,
+                type: event.meta.type,
+                payload,
+                createdAt: event.meta.createdAt,
+            })),
+        );
+
+        if (!result.stored) {
+            throw new ConcurrencyError(
+                `durable-events: ${this.constructor.name} ${this.#ulid} has version ${result.lastVersion} in the event store, `
+                    + `not ${this.#storedVersion}. Load the aggregate again.`,
+            );
+        }
+
+        this.#newEvents = this.#newEvents.slice(newEvents.length);
+        this.#storedVersion = newEvents.at(-1).event.meta.version;
+
+        for (const { event } of newEvents) {
+            for (const consumer of config.consumers) {
+                try {
+                    await consumer.handle(event);
+                } catch (cause) {
+                    throw new ConsumerError(consumer.constructor.name, event, cause);
+                }
+            }
+        }
+
+        return this;
+    }
+
+    #apply(event) {
+        const result = this.applyEvents(event);
+
+        if (typeof result?.then === 'function') {
+            throw new Error(`durable-events: ${this.constructor.name}.applyEvents() must be sync.`);
+        }
+
+        this.#version = event.meta.version;
+    }
+}

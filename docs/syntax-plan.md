@@ -1,6 +1,6 @@
 # durable-events: syntax plan
 
-Status: draft 4 for review. Section 12 shows your decisions and the open points. This document gives the public syntax and the event store schema. The implementation plan comes after you approve the syntax.
+Status: approved. Version 0.1.0 of the library in `src/` implements this plan. Section 12 shows the decisions, and section 13 shows what is implemented.
 
 This library follows [spatie/laravel-event-sourcing v7](https://spatie.be/docs/laravel-event-sourcing/v7/introduction), but it has fewer features.
 
@@ -13,8 +13,8 @@ This draft keeps your initial syntax where it runs in JavaScript. The table show
 | `class UserCreated extends Event` with a constructor and no `super()` | `class UserCreated` with the same constructor | Your form throws a `ReferenceError` at `new UserCreated(...)`. Section 4.1 gives three correct forms. |
 | `UserAggregateRoot` with `recordThat()` | Kept | |
 | `markActive(email)` | `markActive()` | The parameter was not used. |
-| No state in the aggregate | State and one `applyEvents(event)` method with `switch (event.constructor.name)` | Your request. Without state, the aggregate cannot apply a rule, for example "create a user one time only". |
-| `UserProjection extends EventConsumer` with `handle(event)`, `switch (event.constructor.name)`, and a planned "is this an event?" check | Kept, without the check | `handle()` gets only events that the library recorded. Section 6.1. |
+| No state in the aggregate | State and one `applyEvents(event)` method with `switch (event.constructor)` | Your request. Without state, the aggregate cannot apply a rule, for example "create a user one time only". |
+| `UserProjection extends EventConsumer` with `handle(event)`, `switch (event.constructor.name)`, and a planned "is this an event?" check | `handle(event)` with `switch (event.constructor)`, without the check | `handle()` gets only events that the library recorded (section 6.1). The class in the `switch` is your decision 5 (section 6.4). |
 | `event.ulid()` | `event.meta.aggregateUlid` | It was not clear if `ulid()` is the ULID of the event or of the aggregate. Section 4.3. |
 | `UserAggregateRoot.load(ulid).create(...).markActive().save()` | `const user = await UserAggregateRoot.load(ulid);` then `await user.create(...).markActive().save();` | `load()` is async. Section 2 gives the options. |
 | Not shown | A setup file with `configure()` | The library must know the event classes and the consumers. Section 7. |
@@ -101,12 +101,12 @@ export default class UserAggregateRoot extends AggregateRoot {
 
     // The only place that changes the state. It runs on record and on load.
     applyEvents(event) {
-        switch (event.constructor.name) {
-            case 'UserCreated':
+        switch (event.constructor) {
+            case UserCreated:
                 this.email = event.email;
                 break;
 
-            case 'UserMarkedActive':
+            case UserMarkedActive:
                 this.active = true;
                 break;
         }
@@ -119,13 +119,15 @@ export default class UserAggregateRoot extends AggregateRoot {
 ```js
 import { env } from 'cloudflare:workers';
 import { EventConsumer } from 'durable-events';
+import UserCreated from '../events/UserCreated.js';
+import UserMarkedActive from '../events/UserMarkedActive.js';
 
 export default class UserProjection extends EventConsumer {
     async handle(event) {
         const ulid = event.meta.aggregateUlid;
 
-        switch (event.constructor.name) {
-            case 'UserCreated':
+        switch (event.constructor) {
+            case UserCreated:
                 // Safe to run again for the same event (section 10, item 4).
                 await env.DB
                     .prepare('INSERT INTO users (ulid, email, active) VALUES (?, ?, 0) ON CONFLICT (ulid) DO UPDATE SET email = excluded.email')
@@ -133,7 +135,7 @@ export default class UserProjection extends EventConsumer {
                     .run();
                 break;
 
-            case 'UserMarkedActive':
+            case UserMarkedActive:
                 await env.DB
                     .prepare('UPDATE users SET active = 1 WHERE ulid = ?')
                     .bind(ulid)
@@ -311,7 +313,7 @@ CAUTION: If the event store has events of a class, do not rename that class. Thi
 | `applyEvents(event)` | sync | You write this method. It changes the state for one event. |
 | `ulid` | getter | ULID of the aggregate |
 | `version` | getter | Version of the last applied event |
-| `static store` | property | `'shared'` (default) or `'per-aggregate'`. See section 8.1. |
+| `static store` | property | `'global'` (default) or `'per-aggregate'`. See section 8.1. |
 | `static binding` | property | Name of the Durable Object binding for this class. The default is the `binding` option of `configure()`. See section 8.1. |
 
 The library reserves these names in an aggregate: `load`, `recordThat`, `save`, `applyEvents`, `ulid`, `version`, `store`, and `binding`.
@@ -320,7 +322,7 @@ The method gets one event. Thus `applyEvent` (singular) is a more exact name. Th
 
 `load()` accepts only a valid ULID: 26 characters, capital Crockford base32 letters and digits, and a first character from 0 to 7. The library does not change the case. If the value is not valid, `load()` throws an error.
 
-For a new ULID, `load()` still calls the event store one time, and it reads 0 rows. This keeps one syntax for new and existing aggregates, as in your initial syntax. With `'per-aggregate'`, this call also makes the Durable Object instance and its empty table. They stay stored, also if `save()` does not run.
+For a new ULID, `load()` still calls the event store one time, and it reads 0 rows. This keeps one syntax for new and existing aggregates, as in your initial syntax. This call stores nothing. Only the first `save()` makes the table.
 
 ### 5.2 Rules for an aggregate
 
@@ -329,14 +331,14 @@ For a new ULID, `load()` still calls the event store one time, and it reads 0 ro
 - Only `applyEvents()` changes the state. A command must not change the state directly. Thus `load()` builds the same state again from the events.
 - `recordThat()` calls `applyEvents()` immediately. Thus the next command in a chain sees the new state. In `create(...).markActive()`, the `markActive()` command sees the `email` that `create()` set.
 - If `applyEvents()` has no `case` for an event, the event changes nothing. This behavior is correct for an event that does not change the state.
-- If a `case` label has a typo, the label never matches, and no error occurs. A later command that reads the state can then throw a wrong business error, for example "The user does not exist." Make each label the same as the file name.
+- Each `case` label is an event class (form B, section 6.4). ESLint (`no-undef`) finds a typo in a label.
 
 An alternative to the class name is the class itself: `switch (event.constructor) { case UserCreated: ... }`. Section 6.4 compares the two forms.
 
 ### 5.3 What `save()` does
 
 1. If there are no new events, `save()` returns immediately.
-2. `save()` checks the size of each event and of the batch (section 8.7). In form 2, it also loads the class of each new event through the `events` function and checks the class name (section 7.3). If a check fails, `save()` throws an error and stores nothing.
+2. `save()` checks the size of each event (section 8.7). In form 2, it also loads the class of each new event through the `events` function and checks the class name (section 7.3). If a check fails, `save()` throws an error and stores nothing.
 3. It sends all new events and the expected version to the event store, in one call.
 4. The event store starts one SQLite transaction. It makes sure that the last stored version is equal to the expected version. Then it inserts the events.
 5. If the versions are not equal, the event store inserts nothing. `save()` then throws a `ConcurrencyError`, and the new events stay in the aggregate.
@@ -409,9 +411,9 @@ If you add replay later, the library must know which consumers it can run again.
 
 ### 6.4 Compare: class name or class in the `switch`
 
-This decision is open (section 12). The two forms work the same way in `applyEvents()` and in `handle()`. The examples show the consumer of section 3.
+Your decision: form B. Section 3 uses it. The two forms work the same way in `applyEvents()` and in `handle()`. The examples show the consumer of section 3.
 
-Form A, the class name as a string. Your initial syntax and section 3 use this form.
+Form A, the class name as a string. Your initial syntax used this form.
 
 ```js
 import { env } from 'cloudflare:workers';
@@ -592,7 +594,7 @@ Check 1 does not find one class that the bundler renamed because two modules use
 
 ```js
 export default class OrderAggregateRoot extends AggregateRoot {
-    static store = 'per-aggregate'; // default: 'shared'
+    static store = 'per-aggregate'; // default: 'global'
 }
 ```
 
@@ -600,21 +602,21 @@ The library selects the Durable Object instance by name:
 
 | `static store` | Instance name | Instances |
 |---|---|---|
-| `'shared'` (default) | `'shared'` | One for all aggregates with `'shared'` |
+| `'global'` (default) | `'global'` | One for all aggregates with `'global'` |
 | `'per-aggregate'` | The aggregate ULID | One for each aggregate |
 
-If the value is not `'shared'` or `'per-aggregate'`, the library throws an error. Both values use the same Durable Object class, the same binding, and the same table schema (section 8.3). Section 8.2 compares them.
+If the value is not `'global'` or `'per-aggregate'`, the library throws an error. Both values use the same Durable Object class, the same binding, and the same table schema (section 8.3). Section 8.2 compares them.
 
 CAUTION: If an aggregate class has stored events, do not change its `static store` or `static binding`. The library does not move events. After the change, `load()` reads from the other instance, and the aggregates look empty. To move the events, you must copy them with a one-time script. The library does not include this script.
 
-### 8.2 Shared or per aggregate: details
+### 8.2 Global or per aggregate: details
 
 Each aggregate class selects its mode. You can use both modes in one application.
 
 `src/aggregates/SettingsAggregateRoot.js`:
 
 ```js
-// One instance for all settings aggregates, and for all other 'shared' classes.
+// One instance for all settings aggregates, and for all other 'global' classes.
 export default class SettingsAggregateRoot extends AggregateRoot {}
 ```
 
@@ -627,49 +629,47 @@ export default class UserAggregateRoot extends AggregateRoot {
 }
 ```
 
-Section 3 uses the default, `'shared'`, for `UserAggregateRoot`. This example shows the other mode.
+Section 3 uses the default, `'global'`, for `UserAggregateRoot`. This example shows the other mode.
 
 #### What happens in a request
 
-With `'shared'`:
+With `'global'`:
 
-1. The Worker calls `EVENT_STORE.getByName('shared')`. All requests for all `'shared'` aggregates go to this one instance.
-2. The instance reads or writes the rows of one aggregate in its `events` table. The table has the events of all `'shared'` aggregates.
+1. The Worker calls `EVENT_STORE.getByName('global')`. All requests for all `'global'` aggregates go to this one instance.
+2. The instance reads or writes the rows of one aggregate in its `events` table. The table has the events of all `'global'` aggregates.
 
 With `'per-aggregate'`:
 
 1. The Worker calls `EVENT_STORE.getByName(userUlid)`. Each aggregate has its own instance.
-2. The first `load()` of a ULID makes the instance and its empty table. The table has the events of this aggregate only.
-
-CAUTION: With the `EventStore` class of section 8.4, the instance and its table stay stored, also if `save()` does not run. Cloudflare bills this storage until the data is removed. Thus do not call `load()` with a ULID from a request before you know that the aggregate exists. Section 13 lists a change that removes this problem.
+2. The first `save()` of a ULID makes the table in the instance. The table has the events of this aggregate only. A `load()` of an unknown ULID stores nothing.
 
 #### Comparison
 
-| Topic | `'shared'` | `'per-aggregate'` |
+| Topic | `'global'` | `'per-aggregate'` |
 |---|---|---|
-| Instances | One for all `'shared'` aggregates of all classes that use the same binding | One for each aggregate |
+| Instances | One for all `'global'` aggregates of all classes that use the same binding | One for each aggregate |
 | Location | Cloudflare makes an instance near its first request. Currently, Cloudflare does not move an instance after it makes it ([Data location](https://developers.cloudflare.com/durable-objects/reference/data-location/)). Thus requests from all regions go to one location. | Each instance is near the first request for its aggregate. For a user, this is usually the user's region. |
-| Throughput | Approximately 100 to 250 commands each second, for all `'shared'` aggregates together (a low estimate, see below) | The same limit for each aggregate. The total grows with the number of aggregates. |
+| Throughput | Approximately 100 to 250 commands each second, for all `'global'` aggregates together (a low estimate, see below) | The same limit for each aggregate. The total grows with the number of aggregates. |
 | Storage limit | 10 GB for all events together on Workers Paid (1 GB on Workers Free). If the instance is full, writes fail with `SQLITE_FULL`, and reads continue ([Limits](https://developers.cloudflare.com/durable-objects/platform/limits/)). | 10 GB for each aggregate on Workers Paid. The limit of 32 MiB for `load()` comes first (section 8.7). |
 | Storage cost | One database | More than 12 KB for each aggregate. An empty SQLite database uses approximately 12 KB, and the table and its index use some KB more. One million aggregates use more than 12 GB. At $0.20 for each GB-month, 12 GB costs $2.40 each month. The tests did not measure this number. |
-| First request for an aggregate | No extra cost. Only the first request of the `'shared'` instance takes more time. | 1 row read and 3 rows written for the `CREATE TABLE` (measured in local workerd). The first call for a new name also takes up to a few hundred milliseconds more, because Cloudflare makes sure that no other location made the instance ([namespace API](https://developers.cloudflare.com/durable-objects/api/namespace/)). |
+| First request for an aggregate | No extra cost. Only the first request of the `'global'` instance takes more time. | 1 row read and 3 rows written for the `CREATE TABLE` in the first `save()` (measured in local workerd). The first call for a new name also takes up to a few hundred milliseconds more, because Cloudflare makes sure that no other location made the instance ([namespace API](https://developers.cloudflare.com/durable-objects/api/namespace/)). |
 | Idle time | With steady traffic, the instance stays in memory. | Most instances are idle. After 10 seconds without a request, an instance hibernates, and the runtime removes it from memory. The next request runs the constructor again. Thus that request takes more time ([Lifecycle](https://developers.cloudflare.com/durable-objects/concepts/durable-object-lifecycle/)). |
-| Requests and duration | The number of requests is the same in both modes: two for each command. An idle `EventStore` instance has no duration charges, because it uses no timers, no `waitUntil()`, and no WebSockets ([Pricing](https://developers.cloudflare.com/durable-objects/platform/pricing/)). Requests that run at the same time in one instance share its duration. Thus `'shared'` can have a little less duration. | |
-| Order of events | One order for all `'shared'` aggregates of one binding (`sequence`) | Order in one aggregate only |
+| Requests and duration | The number of requests is the same in both modes: two for each command. An idle `EventStore` instance has no duration charges, because it uses no timers, no `waitUntil()`, and no WebSockets ([Pricing](https://developers.cloudflare.com/durable-objects/platform/pricing/)). Requests that run at the same time in one instance share its duration. Thus `'global'` can have a little less duration. | |
+| Order of events | One order for all `'global'` aggregates of one binding (`sequence`) | Order in one aggregate only |
 | Read all events later, for example for a new consumer or a replay | Easy. A new `EventStore` method reads the table in `sequence` order, in pages of less than 32 MiB (section 8.7). | Harder. A Worker cannot list Durable Object instances through its binding. The Cloudflare REST API lists the object IDs of a namespace, with an API token. A script then calls `EVENT_STORE.get(EVENT_STORE.idFromString(id))` for each ID and reads the events. Each row has its `aggregate_ulid`. |
-| A hot aggregate | If one aggregate gets many requests, all `'shared'` aggregates become slower. An overloaded instance returns `Durable Object is overloaded`. | Only the hot aggregate becomes slower. |
+| A hot aggregate | If one aggregate gets many requests, all `'global'` aggregates become slower. An overloaded instance returns `Durable Object is overloaded`. | Only the hot aggregate becomes slower. |
 | Consistency | The same in both modes: one writer for each aggregate, and the version check in `save()` | |
 | One transaction for two aggregates | Not possible. Each `save()` stores one aggregate. | Not possible |
 
 The throughput estimate: each command needs two calls to the event store, `load()` and `save()`. One Durable Object can process approximately 200 to 500 requests each second, if the requests write to storage ([Rules of Durable Objects](https://developers.cloudflare.com/durable-objects/best-practices/rules-of-durable-objects/)). `load()` only reads. Thus 100 to 250 commands each second is a low estimate. The tests did not measure this number.
 
-The storage estimate for `'shared'`: one event uses approximately 0.5 KB to 1 KB with its index entry, if the payload is small. Thus 10 GB holds approximately 10 to 20 million events. The tests did not measure this number.
+The storage estimate for `'global'`: one event uses approximately 0.5 KB to 1 KB with its index entry, if the payload is small. Thus 10 GB holds approximately 10 to 20 million events. The tests did not measure this number.
 
 The storage cost: SQLite storage costs $0.20 for each GB-month, after the first 5 GB-month of the Workers Paid plan ([Pricing](https://developers.cloudflare.com/durable-objects/platform/pricing/)).
 
 #### When to use each mode
 
-Use `'shared'` for:
+Use `'global'` for:
 
 - A small or medium application, with users in one region.
 - Aggregates with few instances or little traffic, for example settings or other administration data.
@@ -681,7 +681,7 @@ Use `'per-aggregate'` for:
 - Users in many regions. Each instance is near its user.
 - A class with hot spots, where one instance can get many requests.
 
-Cloudflare recommends one Durable Object for each entity, and not one global Durable Object ([Rules of Durable Objects](https://developers.cloudflare.com/durable-objects/best-practices/rules-of-durable-objects/)). The `'shared'` default does not follow this rule. It is a trade-off: an easy replay and one order of events, with a limit of approximately 100 to 250 commands each second for all `'shared'` aggregates together.
+Cloudflare recommends one Durable Object for each entity, and not one global Durable Object ([Rules of Durable Objects](https://developers.cloudflare.com/durable-objects/best-practices/rules-of-durable-objects/)). The `'global'` default does not follow this rule. It is a trade-off: an easy replay and one order of events, with a limit of approximately 100 to 250 commands each second for all `'global'` aggregates together.
 
 Select the mode of each class before you deploy it to production. A later change needs a copy script (the CAUTION in section 8.1).
 
@@ -691,7 +691,7 @@ A third mode is possible later: one instance for each aggregate class (`static s
 
 ### 8.3 Schema
 
-Each Durable Object instance has one table. The schema is the same for `'shared'` and `'per-aggregate'`.
+Each Durable Object instance has one table. The schema is the same for `'global'` and `'per-aggregate'`.
 
 ```sql
 CREATE TABLE IF NOT EXISTS events (
@@ -716,56 +716,17 @@ CREATE TABLE IF NOT EXISTS events (
 
 ### 8.4 Durable Object class
 
-The library exports this class. Your Worker entry exports it again (section 3).
+The library exports this class (`src/event-store.js`). Your Worker entry exports it again (section 3). It has two RPC methods:
 
-```js
-import { DurableObject } from 'cloudflare:workers';
+- `load(aggregateUlid)` returns the rows of one aggregate in version order. If the table does not exist, it returns no rows and stores nothing.
+- `append(aggregateType, aggregateUlid, expectedVersion, events)` makes the table on the first call. Then, in one `transactionSync()`, it compares the last stored version with `expectedVersion` and inserts the events. It returns `{ stored, lastVersion }`.
 
-export class EventStore extends DurableObject {
-    constructor(ctx, env) {
-        super(ctx, env);
-        ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS events (...)`); // schema of section 8.3
-    }
-
-    load(aggregateUlid) {
-        return this.ctx.storage.sql
-            .exec(
-                'SELECT event_ulid, aggregate_type, version, type, payload, created_at FROM events WHERE aggregate_ulid = ? ORDER BY version',
-                aggregateUlid,
-            )
-            .toArray();
-    }
-
-    append(aggregateType, aggregateUlid, expectedVersion, events) {
-        const sql = this.ctx.storage.sql;
-
-        return this.ctx.storage.transactionSync(() => {
-            const { last } = sql
-                .exec('SELECT COALESCE(MAX(version), 0) AS last FROM events WHERE aggregate_ulid = ?', aggregateUlid)
-                .one();
-
-            // A version conflict is a normal result, not an error.
-            if (last !== expectedVersion) {
-                return { stored: false, lastVersion: last };
-            }
-
-            for (const event of events) {
-                sql.exec(
-                    'INSERT INTO events (event_ulid, aggregate_type, aggregate_ulid, version, type, payload, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
-                    event.eventUlid, aggregateType, aggregateUlid, event.version, event.type, event.payload, event.createdAt,
-                );
-            }
-
-            return { stored: true, lastVersion: last + events.length };
-        });
-    }
-}
-```
+A retry after a lost response is safe. If the first event of the batch is stored already at the expected position, `append()` returns `{ stored: true }` and inserts nothing.
 
 Tested results (wrangler 4.156.1, local workerd, compatibility dates 2026-04-01, 2026-10-01 and 2026-11-01):
 
-- This class, with the full schema, ran in the prototype of section 14.
-- The sync `CREATE TABLE IF NOT EXISTS` in the constructor works. The rows stay after a restart.
+- This class, with the full schema, ran in the prototype of section 14 and in the test suite of the library.
+- The sync `CREATE TABLE IF NOT EXISTS` works. The rows stay after a restart.
 - `load()` returns a plain array of rows in version order.
 - If an `INSERT` fails, `transactionSync()` removes all rows of that call. A failed call does not use a `sequence` value.
 - `load()` and `append()` are sync methods. The Worker still gets a value that it can `await`.
@@ -788,8 +749,8 @@ Tested in local workerd, with the billing rules of the [Durable Objects pricing 
 | Operation | Rows read | Rows written |
 |---|---|---|
 | `load()` of an aggregate with N events | N or N + 1 | 0 |
-| `load()` of a new aggregate, in an instance that exists | 0 | 0 |
-| The first call to a new instance (the `CREATE TABLE` in the constructor). With `'per-aggregate'`, this is the first `load()` of each aggregate. | 1 | 3 |
+| `load()` of a new aggregate | 0, and one check for the table until the instance knows that the table exists | 0 |
+| The first `append()` to a new instance (the `CREATE TABLE`). With `'per-aggregate'`, this is the first `save()` of each aggregate. | 1 | 3 |
 | `append()`, the version check, one time for each call | 1 (0 for a new aggregate) | 0 |
 | `append()`, for each event | 0 | 2 (the row and the `UNIQUE` index) |
 
@@ -808,9 +769,10 @@ Tested results:
 - A batch of more than 32 MiB fails in the Worker before the call. Nothing is stored.
 - The 32 MiB limit also applies to the result of `load()`. If all stored events of one aggregate are more than 32 MiB together, `load()` fails for each later call. Then you cannot load or change that aggregate.
 
-Thus the library checks the sizes itself, in UTF-8 bytes:
+Thus:
 
-- `save()` checks each payload (less than 2 MB) and the batch (less than 32 MiB) before the call. If a check fails, `save()` throws an error and stores nothing. The behavior is then the same in local tests and on Cloudflare.
+- `save()` checks each payload before the call: 1,900,000 UTF-8 bytes or less. This leaves room for the other columns. If the check fails, `save()` throws an error and stores nothing. The behavior is then the same in local tests and on Cloudflare.
+- The runtime stops a batch of more than 32 MiB before the call, with a clear error. Thus the library does not check the batch.
 - `save()` sends all new events in one call, because one call is one transaction with one version check. It does not split a batch.
 - The total size of one aggregate is a design limit (section 10, item 8).
 
@@ -843,12 +805,12 @@ The library gets the binding through `import { env } from 'cloudflare:workers'`.
 ## 10. Things that you can miss
 
 1. **Concurrency.** Two requests can change the same aggregate at the same time. The version check in `save()` stops the second request.
-2. **Typos in `case` labels.** If a `case` label has a typo, the label never matches, and no error occurs. Unit tests for each aggregate and consumer find these errors. Section 6.4 compares an alternative.
+2. **Typos in `case` labels.** Use ESLint with the rule `no-undef`. It finds a typo in a class label (section 6.4). Unit tests for each aggregate and consumer also find these errors.
 3. **Payload changes in the future.** There is no upcaster (a tool that changes an old event to the new format). Add new fields only. Give each new field a default value in `applyEvents()` and in each `handle()` that reads it. An old event does not have the new field, because the library does not run the constructor on load. Do not rename or remove a field. For a large change, make a new event class.
 4. **A consumer error after the events are stored.** There is no queue and no replay. Thus a failed consumer leaves the read model out of date, and there is no automatic repair. The same problem occurs if the Worker stops after the call to the event store and before the consumers finish. To decrease this risk:
    - Make each consumer safe to run again for the same event, for example with `INSERT ... ON CONFLICT DO UPDATE`.
    - Log the event ULID (`meta.eventUlid`) of each failure.
-   - If its throughput is sufficient, use the default event store, `'shared'`. Then a small replay function is easy to add later. With `'per-aggregate'`, a replay needs the list of object IDs from the Cloudflare REST API (section 8.2).
+   - If its throughput is sufficient, use the default event store, `'global'`. Then a small replay function is easy to add later. With `'per-aggregate'`, a replay needs the list of object IDs from the Cloudflare REST API (section 8.2).
 5. **Personal data.** Events are permanent. You cannot delete an email address from an event. Put as little personal data in events as you can.
 6. **Tests.** The implementation plan will define an in-memory store for unit tests. For integration tests, use the Cloudflare Vitest integration (`@cloudflare/vitest-plugin`).
 7. **Custom metadata.** An audit trail often needs the user that started the action, or a request ID. A possible later addition: `recordThat(event, { actorUlid })`. The library then stores the value in `event.meta.custom`.
@@ -873,18 +835,23 @@ The library gets the binding through `import { env } from 'cloudflare:workers'`.
 | 2 | Discovery (section 7) | Decided | Vite globs (form 1) |
 | 3 | The `load()` chain (section 2) | Decided | Two statements |
 | 4 | Access to metadata (section 4.3) | Decided | `event.meta`, with `meta.eventUlid` for the ULID of the event |
-| 5 | Labels in a `switch` (section 6.4) | Open | Recommendation: the class (form B in section 6.4). Your initial syntax used the class name (form A). |
-| 6 | Event store mode (section 8.2) | Open | Recommendation: `'shared'` as the library default. `'per-aggregate'` for `UserAggregateRoot`, if you expect many users or users in many regions. Then the change of section 13 for new instances is necessary. |
+| 5 | Labels in a `switch` (section 6.4) | Decided | The class (form B) |
+| 6 | Event store mode (section 8.2) | Decided | `'global'` is the default. `'per-aggregate'` is the other value. |
 
-## 13. Points for the implementation plan
+## 13. Implementation status (version 0.1.0)
 
-- The ULID library: `ulid` 3.x with `monotonicFactory()`. Its browser build uses `crypto.getRandomValues()`, which Workers supports. The package must use this build, or include a copy of it.
-- The package format: ES modules only. Runtime imports: `cloudflare:workers` and `ulid`.
-- A guard in `load()`: if the stored aggregate type is not the same as the class, throw an error.
+Implemented:
+
+- The library makes ULIDs itself (`src/ulid.js`). Thus it has no runtime dependencies. The only runtime import is `cloudflare:workers`.
+- The package format: ES modules only.
+- A guard in `load()`: if the stored aggregate type is not the same as the class, `load()` throws an error.
 - The size checks in `save()` (section 8.7).
-- Paging in `load()`, if an aggregate can grow to more than 32 MiB (section 10, item 8).
+- New instances without stored data: only `append()` makes the table. A `load()` of an unknown ULID stores nothing. A test confirms this.
+
+Not implemented:
+
+- Paging in `load()`, for an aggregate with more than 32 MiB of events (section 10, item 8).
 - The in-memory store for tests (section 10, item 6, and section 8.1, item 3).
-- New instances without stored data: make the table in `append()` only. Then `load()` returns no rows if the table does not exist, and a `load()` of an unknown ULID stores nothing. A test must confirm this (section 8.2).
 
 ## 14. How this plan was tested
 
@@ -915,6 +882,6 @@ These prototype checks passed:
 
 These points are not tested:
 
-- The size checks in `save()` (section 8.7). The prototype had no size check. The size results in section 8.7 come from the Durable Object without this check.
+- The size checks in `save()` (section 8.7) on Cloudflare. The test suite of the library tests them in local workerd only.
 - Form 2 with Vite.
 - A deployment to Cloudflare. All numbers come from local workerd.

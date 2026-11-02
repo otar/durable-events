@@ -1,0 +1,9 @@
+{
+    "name": "durable-events-test",
+    "main": "worker.js",
+    "compatibility_date": "2026-11-01",
+    "durable_objects": {
+        "bindings": [{ "name": "EVENT_STORE", "class_name": "EventStore" }]
+    },
+    "migrations": [{ "tag": "v1", "new_sqlite_classes": ["EventStore"] }]
+}
