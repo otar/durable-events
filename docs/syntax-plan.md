@@ -799,12 +799,12 @@ The Workers Paid plan includes 25 billion rows read and 50 million rows written 
 
 Two Cloudflare limits apply:
 
-- One row can have a maximum of 2 MB. Thus the JSON payload of one event must be less than about 2 MB.
+- One row can have a maximum of 2 MB. Thus the JSON payload of one event must be less than approximately 2 MB.
 - The arguments and the return value of one RPC call can have a maximum of 32 MiB.
 
 Tested results:
 
-- Local workerd does not apply the 2 MB limit. It stored an event of 2.5 MB, and it failed only at about 8 MiB (`SQLITE_TOOBIG`). Thus a local test does not find a payload that is too large for Cloudflare.
+- Local workerd does not apply the 2 MB limit. It stored an event of 2.5 MB, and it failed only at approximately 8 MiB (`SQLITE_TOOBIG`). Thus a local test does not find a payload that is too large for Cloudflare.
 - A batch of more than 32 MiB fails in the Worker before the call. Nothing is stored.
 - The 32 MiB limit also applies to the result of `load()`. If all stored events of one aggregate are more than 32 MiB together, `load()` fails for each later call. Then you cannot load or change that aggregate.
 
