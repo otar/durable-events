@@ -22,6 +22,24 @@ describe('configure()', () => {
         expect(() => configure({ events: {}, consumers: modules })).toThrow("each consumer must be a class that extends EventConsumer. For a Vite glob, use import.meta.glob('./folder/*.js', { eager: true, import: 'default' })");
     });
 
+    it('rejects upcasters that are not an array of functions', () => {
+        class TaskAdded {
+            static upcasters = 'not an array';
+        }
+
+        expect(() => configure({ events: { './events/TaskAdded.js': TaskAdded } })).toThrow('TaskAdded.upcasters must be an array of functions');
+    });
+
+    it('rejects a former name that another event uses', () => {
+        class TaskAdded {}
+        class TaskCreated {
+            static formerNames = ['TaskAdded'];
+        }
+
+        const events = { './events/TaskAdded.js': TaskAdded, './events/TaskCreated.js': TaskCreated };
+        expect(() => configure({ events })).toThrow('TaskCreated.formerNames has TaskAdded, but another event uses this name');
+    });
+
     it('loads the event classes with a function', async () => {
         configure({ events: (name) => import(`./fixtures/events/${name}.js`) });
 

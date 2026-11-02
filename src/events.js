@@ -27,21 +27,61 @@ export function seal(event, meta) {
 }
 
 /**
- * Makes an event object again from a stored row, without its constructor.
+ * Returns the schema version of new events of a class: 1, plus 1 for each upcaster.
  */
-export function rebuild(eventClass, row, aggregateUlid) {
+export function schemaVersion(eventClass) {
+    return (eventClass.upcasters?.length ?? 0) + 1;
+}
+
+/**
+ * Makes an event object again from a stored row, without its constructor.
+ * The type and the aggregate type are the current class names, also for a row with a former name.
+ */
+export function rebuild(eventClass, row, aggregateType, aggregateUlid) {
+    const payload = upcast(eventClass, row, JSON.parse(row.payload));
+
     // defineProperties, not Object.assign: a "__proto__" key stays a plain property.
-    const properties = Object.getOwnPropertyDescriptors(JSON.parse(row.payload));
-    const event = Object.defineProperties(Object.create(eventClass.prototype), properties);
+    const event = Object.defineProperties(Object.create(eventClass.prototype), Object.getOwnPropertyDescriptors(payload));
 
     return seal(event, {
         eventUlid: row.event_ulid,
-        type: row.type,
-        aggregateType: row.aggregate_type,
+        type: eventClass.name,
+        aggregateType,
         aggregateUlid,
         version: row.version,
         createdAt: row.created_at,
     });
+}
+
+/**
+ * Runs the upcasters that the stored payload does not have yet, in order.
+ */
+function upcast(eventClass, row, payload) {
+    const upcasters = eventClass.upcasters ?? [];
+
+    if (row.schema_version > upcasters.length + 1) {
+        throw new Error(
+            `durable-events: event ${row.event_ulid} has schema version ${row.schema_version}, `
+                + `but ${eventClass.name} has version ${upcasters.length + 1}. Do not remove upcasters.`,
+        );
+    }
+
+    const steps = upcasters.slice(row.schema_version - 1);
+
+    for (const upcaster of steps) {
+        payload = upcaster(payload);
+        const prototype = payload !== null && typeof payload === 'object' ? Object.getPrototypeOf(payload) : undefined;
+
+        if (prototype !== Object.prototype && prototype !== null) {
+            throw new Error(`durable-events: each upcaster of ${eventClass.name} must return a plain object.`);
+        }
+    }
+
+    if (steps.length > 0) {
+        checkJson(payload, `${eventClass.name} (after its upcasters)`);
+    }
+
+    return payload;
 }
 
 function checkJson(value, path) {

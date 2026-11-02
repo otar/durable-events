@@ -30,13 +30,7 @@ export function configure({ events, consumers = [], binding = 'EVENT_STORE' } = 
         throw new Error('durable-events: configure() needs the "events" option.');
     }
 
-    const eventClasses = typeof events === 'function'
-        ? null
-        : new Map(Object.entries(events).map(([path, eventClass]) => {
-            const name = path.split('/').pop().replace(/\.[^.]+$/, '');
-            checkEventClass(eventClass, name, path, GLOB_HINT);
-            return [name, eventClass];
-        }));
+    const eventClasses = typeof events === 'function' ? null : eventMap(events);
 
     const consumerClasses = Array.isArray(consumers)
         ? consumers
@@ -133,8 +127,44 @@ export function eventStore(aggregateClass, name) {
     return namespace.getByName(name);
 }
 
+/**
+ * Makes the map from each stored event name to its class, from a Vite glob object.
+ */
+function eventMap(events) {
+    const map = new Map();
+
+    for (const [path, eventClass] of Object.entries(events)) {
+        const name = path.split('/').pop().replace(/\.[^.]+$/, '');
+        checkEventClass(eventClass, name, path, GLOB_HINT);
+        map.set(name, eventClass);
+    }
+
+    // A stored event with a former name loads as the renamed class.
+    for (const eventClass of [...map.values()]) {
+        for (const formerName of eventClass.formerNames ?? []) {
+            if (map.has(formerName)) {
+                throw new Error(`durable-events: ${eventClass.name}.formerNames has ${formerName}, but another event uses this name.`);
+            }
+
+            map.set(formerName, eventClass);
+        }
+    }
+
+    return map;
+}
+
 function checkEventClass(eventClass, name, file, hint = '') {
     if (typeof eventClass !== 'function' || eventClass.name !== name) {
         throw new Error(`durable-events: the file of ${file} must have one class, named ${name}, as its default export.${hint}`);
+    }
+
+    const { upcasters = [], formerNames = [] } = eventClass;
+
+    if (!Array.isArray(upcasters) || !upcasters.every((upcaster) => typeof upcaster === 'function')) {
+        throw new Error(`durable-events: ${name}.upcasters must be an array of functions.`);
+    }
+
+    if (!Array.isArray(formerNames) || !formerNames.every((formerName) => typeof formerName === 'string' && formerName !== '')) {
+        throw new Error(`durable-events: ${name}.formerNames must be an array of class names.`);
     }
 }

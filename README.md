@@ -88,7 +88,45 @@ export default class UserMarkedActive {}
 
 Use only JSON values in a payload: strings, finite numbers, booleans, `null`, arrays, and plain objects. `undefined` is not a JSON value. The library adds a read-only `event.meta`: `eventUlid`, `type`, `aggregateType`, `aggregateUlid`, `version`, and `createdAt`.
 
-CAUTION: Do not rename an event class or an aggregate class after the event store has its events. The stored events keep the old name.
+## Change an event
+
+The stored events never change. If the payload of an event class changes, add an upcaster to the class. `load()` runs the upcasters for the old events. Thus `applyEvents()` always gets the current shape.
+
+```js
+// src/events/UserCreated.js
+export default class UserCreated {
+    // Each function changes a stored payload by one version.
+    // Add new functions only at the end. Do not remove or reorder them.
+    static upcasters = [
+        // Version 1 to 2: a new property, with a value for the old events.
+        (payload) => ({ ...payload, locale: 'en' }),
+
+        // Version 2 to 3: a renamed property.
+        ({ email, ...payload }) => ({ ...payload, emailAddress: email }),
+    ];
+
+    constructor(emailAddress, passwordHash, locale) {
+        this.emailAddress = emailAddress;
+        this.passwordHash = passwordHash;
+        this.locale = locale;
+    }
+}
+```
+
+The current version of an event class is the number of its upcasters plus 1. The event store keeps this version with each event, and `load()` runs only the missing steps. An upcaster must be sync, and it must return a plain object.
+
+`load()` does not run the constructor. Thus a default value in the constructor does not apply to old events. Use an upcaster.
+
+If you rename an event class, add the old name to `formerNames`. The stored events with the old name then load as the renamed class:
+
+```js
+// src/events/UserRegistered.js (the old name was UserSignedUp)
+export default class UserRegistered {
+    static formerNames = ['UserSignedUp'];
+}
+```
+
+An aggregate class also accepts `static formerNames`. For event classes, `formerNames` needs the Vite globs.
 
 ## Aggregates
 

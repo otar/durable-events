@@ -299,7 +299,31 @@ The library checks that each class name is the same as its file name. If the nam
 
 The event store also keeps the class name of each aggregate (`aggregate_type`).
 
-CAUTION: If the event store has events of a class, do not rename that class. This applies to event classes and to aggregate classes. The stored events keep the old name. `load()` then cannot find the event class, or it finds a different aggregate type, and it throws an error.
+If you rename an event class or an aggregate class, add the old name to `static formerNames` of the class. The stored events keep the old name, and `load()` uses `formerNames` to find the class. For event classes, this needs the Vite globs (form 1).
+
+### 4.5 Upcasters
+
+The stored events never change. If the payload of an event class changes, add an upcaster to the class:
+
+```js
+export default class UserCreated {
+    // Each function changes a stored payload by one version.
+    // Add new functions only at the end. Do not remove or reorder them.
+    static upcasters = [
+        (payload) => ({ ...payload, locale: 'en' }),                     // version 1 to 2
+        ({ email, ...payload }) => ({ ...payload, emailAddress: email }), // version 2 to 3
+    ];
+}
+```
+
+- The current version of a class is the number of its upcasters plus 1. There is no version number to change by hand.
+- `recordThat()` stores the current version with each event, in the `schema_version` column.
+- Before `load()` makes the event object, it runs only the steps that the stored version does not have. Thus `applyEvents()` always gets the current shape.
+- Consumers get only new events, thus they never see an old shape.
+- An upcaster must be sync, and it must return a plain object with JSON values.
+- If a stored version is higher than the current version, `load()` throws an error. This occurs if someone removed an upcaster.
+
+This design follows the research of section 11: all libraries upcast on read, and none changes the stored events.
 
 ## 5. Aggregates
 
@@ -317,7 +341,7 @@ CAUTION: If the event store has events of a class, do not rename that class. Thi
 | `static store(name)` | sync | Returns an object with a `load()` method that uses the event store instance with this name. See section 8.1. |
 | `static binding` | property | Name of the Durable Object binding for this class. The default is the `binding` option of `configure()`. See section 8.1. |
 
-The library reserves these names in an aggregate: `load`, `recordThat`, `save`, `applyEvents`, `ulid`, `version`, `defaultStore`, `store`, and `binding`.
+The library reserves these names in an aggregate: `load`, `recordThat`, `save`, `applyEvents`, `ulid`, `version`, `defaultStore`, `store`, `binding`, and `formerNames`. In an event class, the payload must not use the property name `meta`, and the static properties `upcasters` and `formerNames` have a special meaning.
 
 The method gets one event. Thus `applyEvent` (singular) is a more exact name. This draft keeps your name, `applyEvents`.
 
@@ -713,6 +737,7 @@ CREATE TABLE IF NOT EXISTS events (
     aggregate_ulid TEXT    NOT NULL,
     version        INTEGER NOT NULL,      -- 1, 2, 3, and more for each aggregate
     type           TEXT    NOT NULL,      -- for example 'UserCreated'
+    schema_version INTEGER NOT NULL DEFAULT 1, -- version of the payload shape (section 4.5)
     payload        TEXT    NOT NULL,      -- JSON
     created_at     TEXT    NOT NULL,      -- ISO 8601, UTC
     UNIQUE (aggregate_ulid, version)
@@ -819,7 +844,7 @@ The library gets the binding through `import { env } from 'cloudflare:workers'`.
 
 1. **Concurrency.** Two requests can change the same aggregate at the same time. The version check in `save()` stops the second request.
 2. **Typos in `case` labels.** Use ESLint with the rule `no-undef`. It finds a typo in a class label (section 6.4). Unit tests for each aggregate and consumer also find these errors.
-3. **Payload changes in the future.** There is no upcaster (a tool that changes an old event to the new format). Add new fields only. Give each new field a default value in `applyEvents()` and in each `handle()` that reads it. An old event does not have the new field, because the library does not run the constructor on load. Do not rename or remove a field. For a large change, make a new event class.
+3. **Payload changes in the future.** Add an upcaster to the event class (section 4.5). An old event does not have a new field, because the library does not run the constructor on load. The upcaster gives it the field.
 4. **A consumer error after the events are stored.** There is no queue and no replay. Thus a failed consumer leaves the read model out of date, and there is no automatic repair. The same problem occurs if the Worker stops after the call to the event store and before the consumers finish. To decrease this risk:
    - Make each consumer safe to run again for the same event, for example with `INSERT ... ON CONFLICT DO UPDATE`.
    - Log the event ULID (`meta.eventUlid`) of each failure.
@@ -862,6 +887,7 @@ Implemented:
 - New instances without stored data: only `append()` makes the table. A `load()` of an unknown ULID stores nothing. A test confirms this.
 - Paging in `load()`, for an aggregate with more than 32 MiB of events (section 8.7).
 - `store(name)`, for an event store instance with a name from your code (section 8.1).
+- Upcasters (`static upcasters`) and former class names (`static formerNames`) (section 4.5 and 4.4). A table from version 0.1 gets the `schema_version` column on its first use.
 
 Not implemented:
 
