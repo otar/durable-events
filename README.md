@@ -223,18 +223,29 @@ npx vite build && npx wrangler deploy
 
 `wrangler deploy` uses the configuration that `vite build` writes to `dist/`. Before the first deploy, create the D1 database and put its ID in `wrangler.jsonc`.
 
-## Event store modes
+## Event store instances
+
+Each aggregate class has a default event store:
 
 ```js
 export default class UserAggregateRoot extends AggregateRoot {
-    static store = 'per-aggregate'; // default: 'global'
+    static defaultStore = 'per-aggregate'; // default: 'global'
 }
 ```
 
 - `'global'`: one Durable Object instance keeps the events of all `'global'` aggregates.
 - `'per-aggregate'`: each aggregate has its own instance. Use this mode for many aggregates, or for users in many regions.
 
-CAUTION: Select the mode of each class before production. The library does not move stored events to another instance.
+Your code can also name the instance, for example one instance for each tenant:
+
+```js
+const order = await OrderAggregateRoot.store(`tenant-${tenantId}`).load(orderUlid);
+await order.place(items).save();
+```
+
+`save()` uses the same instance as `load()`. Give the same name for an aggregate each time. With a different name, the aggregate looks empty.
+
+CAUTION: Select the instance of each aggregate before production. The library does not move stored events to another instance.
 
 ## Errors
 
@@ -251,7 +262,7 @@ If the Worker does not start and the error says that "the build tool changed the
 
 - The payload of one event must be 1,900,000 bytes or less.
 - The new events of one `save()` must be less than 32 MiB together. This is a limit of Cloudflare RPC.
-- `load()` reads all events of an aggregate in one call, with the same 32 MiB limit. There are no snapshots. Thus keep each aggregate small.
+- `load()` reads the events in pages. The limits for one aggregate are 10 GB of storage, and the time and memory of the Worker to apply all events. There are no snapshots. Thus keep each aggregate small.
 
 ## Without Vite
 

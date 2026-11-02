@@ -313,10 +313,11 @@ CAUTION: If the event store has events of a class, do not rename that class. Thi
 | `applyEvents(event)` | sync | You write this method. It changes the state for one event. |
 | `ulid` | getter | ULID of the aggregate |
 | `version` | getter | Version of the last applied event |
-| `static store` | property | `'global'` (default) or `'per-aggregate'`. See section 8.1. |
+| `static defaultStore` | property | `'global'` (default) or `'per-aggregate'`. See section 8.1. |
+| `static store(name)` | sync | Returns an object with a `load()` method that uses the event store instance with this name. See section 8.1. |
 | `static binding` | property | Name of the Durable Object binding for this class. The default is the `binding` option of `configure()`. See section 8.1. |
 
-The library reserves these names in an aggregate: `load`, `recordThat`, `save`, `applyEvents`, `ulid`, `version`, `store`, and `binding`.
+The library reserves these names in an aggregate: `load`, `recordThat`, `save`, `applyEvents`, `ulid`, `version`, `defaultStore`, `store`, and `binding`.
 
 The method gets one event. Thus `applyEvent` (singular) is a more exact name. This draft keeps your name, `applyEvents`.
 
@@ -588,26 +589,37 @@ Check 1 does not find one class that the bundler renamed because two modules use
 
 "Another event store" can mean three things:
 
-1. Another instance of the same Durable Object, with `static store`. The rest of this section explains it.
+1. Another instance of the same Durable Object, with `static defaultStore` or with `store(name)`. The rest of this section explains it.
 2. Another Durable Object binding, with `static binding = 'ORDER_EVENTS'`. Use this if one aggregate class must have its own Durable Object class. The binding must use a different class name. For example, add `export class OrderEventStore extends EventStore {}` to your Worker entry, with its own `new_sqlite_classes` migration. Two bindings with the same class name use the same instances.
 3. Another kind of store, for example an in-memory store for tests. The implementation plan will define it.
 
 ```js
 export default class OrderAggregateRoot extends AggregateRoot {
-    static store = 'per-aggregate'; // default: 'global'
+    static defaultStore = 'per-aggregate'; // default: 'global'
 }
 ```
 
 The library selects the Durable Object instance by name:
 
-| `static store` | Instance name | Instances |
+| `static defaultStore` | Instance name | Instances |
 |---|---|---|
 | `'global'` (default) | `'global'` | One for all aggregates with `'global'` |
 | `'per-aggregate'` | The aggregate ULID | One for each aggregate |
 
 If the value is not `'global'` or `'per-aggregate'`, the library throws an error. Both values use the same Durable Object class, the same binding, and the same table schema (section 8.3). Section 8.2 compares them.
 
-CAUTION: If an aggregate class has stored events, do not change its `static store` or `static binding`. The library does not move events. After the change, `load()` reads from the other instance, and the aggregates look empty. To move the events, you must copy them with a one-time script. The library does not include this script.
+Your code can also name the instance for one call, for example one instance for each tenant:
+
+```js
+const order = await OrderAggregateRoot.store(`tenant-${tenantId}`).load(orderUlid);
+await order.place(items).save();
+```
+
+`store(name)` returns an object with a `load()` method. The aggregate remembers the name, thus `save()` uses the same instance. A name from `store()` replaces `static defaultStore`. Your code must give the same name for an aggregate each time. With a different name, `load()` reads another instance, and the aggregate looks empty.
+
+A class cannot have a static method and a static property with the same name. Thus the class setting has the name `defaultStore`, and the method has the name `store`.
+
+CAUTION: If an aggregate class has stored events, do not change its `static defaultStore`, its `static binding`, or the names that your code gives to `store()`. The library does not move events. After the change, `load()` reads from the other instance, and the aggregates look empty. To move the events, you must copy them with a one-time script. The library does not include this script.
 
 ### 8.2 Global or per aggregate: details
 
@@ -625,7 +637,7 @@ export default class SettingsAggregateRoot extends AggregateRoot {}
 ```js
 // One instance for each user.
 export default class UserAggregateRoot extends AggregateRoot {
-    static store = 'per-aggregate';
+    static defaultStore = 'per-aggregate';
 }
 ```
 
@@ -650,7 +662,7 @@ With `'per-aggregate'`:
 | Instances | One for all `'global'` aggregates of all classes that use the same binding | One for each aggregate |
 | Location | Cloudflare makes an instance near its first request. Currently, Cloudflare does not move an instance after it makes it ([Data location](https://developers.cloudflare.com/durable-objects/reference/data-location/)). Thus requests from all regions go to one location. | Each instance is near the first request for its aggregate. For a user, this is usually the user's region. |
 | Throughput | Approximately 100 to 250 commands each second, for all `'global'` aggregates together (a low estimate, see below) | The same limit for each aggregate. The total grows with the number of aggregates. |
-| Storage limit | 10 GB for all events together on Workers Paid (1 GB on Workers Free). If the instance is full, writes fail with `SQLITE_FULL`, and reads continue ([Limits](https://developers.cloudflare.com/durable-objects/platform/limits/)). | 10 GB for each aggregate on Workers Paid. The limit of 32 MiB for `load()` comes first (section 8.7). |
+| Storage limit | 10 GB for all events together on Workers Paid (1 GB on Workers Free). If the instance is full, writes fail with `SQLITE_FULL`, and reads continue ([Limits](https://developers.cloudflare.com/durable-objects/platform/limits/)). | 10 GB for each aggregate on Workers Paid. |
 | Storage cost | One database | More than 12 KB for each aggregate. An empty SQLite database uses approximately 12 KB, and the table and its index use some KB more. One million aggregates use more than 12 GB. At $0.20 for each GB-month, 12 GB costs $2.40 each month. The tests did not measure this number. |
 | First request for an aggregate | No extra cost. Only the first request of the `'global'` instance takes more time. | 1 row read and 3 rows written for the `CREATE TABLE` in the first `save()` (measured in local workerd). The first call for a new name also takes up to a few hundred milliseconds more, because Cloudflare makes sure that no other location made the instance ([namespace API](https://developers.cloudflare.com/durable-objects/api/namespace/)). |
 | Idle time | With steady traffic, the instance stays in memory. | Most instances are idle. After 10 seconds without a request, an instance hibernates, and the runtime removes it from memory. The next request runs the constructor again. Thus that request takes more time ([Lifecycle](https://developers.cloudflare.com/durable-objects/concepts/durable-object-lifecycle/)). |
@@ -687,7 +699,7 @@ Select the mode of each class before you deploy it to production. A later change
 
 For `UserAggregateRoot` in the example, `'per-aggregate'` is a good fit if you expect many users or users in many regions. For a later replay, the `users` read model in D1 is not a complete list of ULIDs. If `UserProjection` failed for a `UserCreated` event, D1 has no row for that user. The REST API list of object IDs is complete.
 
-A third mode is possible later: one instance for each aggregate class (`static store = 'per-class'`). It keeps an order of events for each class, and a script can find each instance by the class name. It is not in this plan.
+`store(name)` gives more modes, for example one instance for each tenant, or one instance for each class (`store('orders')`). With known names, a script can find each instance for a later replay.
 
 ### 8.3 Schema
 
@@ -767,13 +779,14 @@ Tested results:
 
 - Local workerd does not apply the 2 MB limit. It stored an event of 2.5 MB, and it failed only at approximately 8 MiB (`SQLITE_TOOBIG`). Thus a local test does not find a payload that is too large for Cloudflare.
 - A batch of more than 32 MiB fails in the Worker before the call. Nothing is stored.
-- The 32 MiB limit also applies to the result of `load()`. If all stored events of one aggregate are more than 32 MiB together, `load()` fails for each later call. Then you cannot load or change that aggregate.
+- The 32 MiB limit also applies to the result of one `load()` call. The first version of the library failed for an aggregate with more than 32 MiB of events.
 
 Thus:
 
 - `save()` checks each payload before the call: 1,900,000 UTF-8 bytes or less. This leaves room for the other columns. If the check fails, `save()` throws an error and stores nothing. The behavior is then the same in local tests and on Cloudflare.
 - The runtime stops a batch of more than 32 MiB before the call, with a clear error. Thus the library does not check the batch.
 - `save()` sends all new events in one call, because one call is one transaction with one version check. It does not split a batch.
+- `load()` reads the events in pages of 16 MiB or less. The page size counts each character as 2 bytes, because RPC can send a string as UTF-16. A test loads an aggregate with 36 MB of events.
 - The total size of one aggregate is a design limit (section 10, item 8).
 
 ### 8.8 Schema changes in the future
@@ -814,7 +827,7 @@ The library gets the binding through `import { env } from 'cloudflare:workers'`.
 5. **Personal data.** Events are permanent. You cannot delete an email address from an event. Put as little personal data in events as you can.
 6. **Tests.** The implementation plan will define an in-memory store for unit tests. For integration tests, use the Cloudflare Vitest integration (`@cloudflare/vitest-plugin`).
 7. **Custom metadata.** An audit trail often needs the user that started the action, or a request ID. A possible later addition: `recordThat(event, { actorUlid })`. The library then stores the value in `event.meta.custom`.
-8. **Large aggregates.** `load()` reads all events of an aggregate in one call. If these events are more than 32 MiB together, you cannot load the aggregate (section 8.7). There are no snapshots. Thus design each aggregate with a limited life, for example one order, not one customer for all time. Paging in `load()` can remove this limit later.
+8. **Large aggregates.** `load()` reads the events in pages (section 8.7). Thus the limits for one aggregate are 10 GB of storage, and the time and memory of the Worker to apply all events. There are no snapshots. Thus design each aggregate with a limited life, for example one order, not one customer for all time.
 
 ## 11. What other libraries do
 
@@ -847,10 +860,11 @@ Implemented:
 - A guard in `load()`: if the stored aggregate type is not the same as the class, `load()` throws an error.
 - The size checks in `save()` (section 8.7).
 - New instances without stored data: only `append()` makes the table. A `load()` of an unknown ULID stores nothing. A test confirms this.
+- Paging in `load()`, for an aggregate with more than 32 MiB of events (section 8.7).
+- `store(name)`, for an event store instance with a name from your code (section 8.1).
 
 Not implemented:
 
-- Paging in `load()`, for an aggregate with more than 32 MiB of events (section 10, item 8).
 - The in-memory store for tests (section 10, item 6, and section 8.1, item 3).
 
 ## 14. How this plan was tested
@@ -874,7 +888,7 @@ These prototype checks passed:
 - A new user: HTTP 201. The event store has 2 events, and the D1 row has `active = 1`.
 - A second `markActive()` on an active user records no event.
 - Two copies of one aggregate: the second `save()` throws, and `error instanceof ConcurrencyError` is `true`. This also works with the compatibility date 2026-04-01. The stored versions do not change.
-- `static store = 'per-aggregate'` stores the events in a different instance.
+- `static store = 'per-aggregate'` (now `static defaultStore`) stores the events in a different instance.
 - A minified build with the default `keep_names` works.
 - With `"keep_names": false`, the Worker does not start. The error comes from the start-up check of section 7.4, before any request. No event is stored.
 - A Vite build with `minify: true` and no `keepNames` also stops at start-up. No event is stored.

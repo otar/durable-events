@@ -1,4 +1,4 @@
-import { config, eventClass, eventName, eventStore } from './config.js';
+import { config, defaultStoreName, eventClass, eventName, eventStore } from './config.js';
 import { ConcurrencyError, ConsumerError } from './errors.js';
 import { payloadOf, rebuild, seal } from './events.js';
 import { isUlid, ulid } from './ulid.js';
@@ -14,38 +14,68 @@ const encoder = new TextEncoder();
  * Base class for aggregates. Make an aggregate only with load().
  */
 export class AggregateRoot {
-    /** 'global': one event store for all aggregates. 'per-aggregate': one event store for each aggregate. */
-    static store = 'global';
+    /**
+     * The event store, if the code does not name one with store().
+     * 'global': one event store for all aggregates. 'per-aggregate': one event store for each aggregate.
+     */
+    static defaultStore = 'global';
 
     /** Name of the Durable Object binding. The default comes from configure(). */
     static binding = undefined;
 
     #ulid = null;
+    #storeName = null;
     #version = 0;
     #storedVersion = 0;
     #newEvents = [];
     #saving = false;
 
     /**
-     * Loads all events of an aggregate, and calls applyEvents() for each event.
+     * Loads all events of an aggregate from its default event store, and calls applyEvents() for each event.
      */
-    static async load(aggregateUlid) {
+    static load(aggregateUlid) {
+        return AggregateRoot.#load(this, aggregateUlid, null);
+    }
+
+    /**
+     * Selects the event store by name: store(`tenant-${tenantId}`).load(ulid).
+     * Use the same name for an aggregate each time.
+     */
+    static store(name) {
+        if (typeof name !== 'string' || name === '') {
+            throw new Error('durable-events: store() needs a name that is a string and not empty.');
+        }
+
+        return {
+            load: (aggregateUlid) => AggregateRoot.#load(this, aggregateUlid, name),
+        };
+    }
+
+    // A static private method works only on AggregateRoot itself, thus the class is a parameter.
+    static async #load(AggregateClass, aggregateUlid, name) {
         if (!isUlid(aggregateUlid)) {
             throw new Error(`durable-events: "${aggregateUlid}" is not a valid ULID.`);
         }
 
-        const aggregate = new this();
+        const aggregate = new AggregateClass();
         aggregate.#ulid = aggregateUlid;
+        aggregate.#storeName = name ?? defaultStoreName(AggregateClass, aggregateUlid);
 
-        const rows = await eventStore(this, aggregateUlid).load(aggregateUlid);
+        const store = eventStore(AggregateClass, aggregate.#storeName);
+        let page;
 
-        for (const row of rows) {
-            if (row.aggregate_type !== this.name) {
-                throw new Error(`durable-events: ${aggregateUlid} is a ${row.aggregate_type}, not a ${this.name}.`);
+        // The event store sends the events in pages, because one RPC result can have a maximum of 32 MiB.
+        do {
+            page = await store.load(aggregateUlid, aggregate.#version);
+
+            for (const row of page.rows) {
+                if (row.aggregate_type !== AggregateClass.name) {
+                    throw new Error(`durable-events: ${aggregateUlid} is a ${row.aggregate_type}, not a ${AggregateClass.name}.`);
+                }
+
+                aggregate.#apply(rebuild(await eventClass(row.type), row, aggregateUlid));
             }
-
-            aggregate.#apply(rebuild(await eventClass(row.type), row, aggregateUlid));
-        }
+        } while (!page.complete);
 
         aggregate.#storedVersion = aggregate.#version;
 
@@ -129,7 +159,7 @@ export class AggregateRoot {
             }
         }
 
-        const result = await eventStore(this.constructor, this.#ulid).append(
+        const result = await eventStore(this.constructor, this.#storeName).append(
             this.constructor.name,
             this.#ulid,
             this.#storedVersion,
