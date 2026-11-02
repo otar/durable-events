@@ -1,27 +1,32 @@
 # durable-events: syntax plan
 
-Status: draft 2 for review. This document gives the public syntax and the event store schema. The implementation plan comes after the syntax is approved.
+Status: draft 3 for review. This document gives the public syntax and the event store schema. The implementation plan comes after you approve the syntax.
 
-The model is [spatie/laravel-event-sourcing v7](https://spatie.be/docs/laravel-event-sourcing/v7/introduction), with fewer features.
+This library follows [spatie/laravel-event-sourcing v7](https://spatie.be/docs/laravel-event-sourcing/v7/introduction), but it has fewer features.
 
-## Changes from draft 1
+## Your initial syntax and this draft
 
-| Draft 1 | Draft 2 | Reason |
+This draft keeps your initial syntax where it runs in JavaScript. The table shows each difference and the reason for it.
+
+| Your initial syntax | This draft | Reason |
 |---|---|---|
-| `retrieve()` and `persist()` | `load()` and `save()` | Your request |
-| One `apply<EventName>()` method for each event | One `applyEvents(event)` method | Your request: one entry point |
-| One `on<EventName>()` method for each event | One `handle(event)` method | Your request: one entry point |
-| `Projector` and `Reactor` | One `EventConsumer` class | Your request. Section 6.3 gives the evaluation. |
-| `class UserCreated extends DomainEvent` with `super()` | A plain class: `class UserCreated` | Section 4.1 |
-| A manual list in `src/events/index.js` | Discovery of the `events` folder | Section 7 |
-| `UserAggregate`, `UserProjector` | `UserAggregateRoot`, `UserProjection` | Your names |
-| A draft schema | A tested schema and Durable Object class | Section 8 |
+| `class UserCreated extends Event` with a constructor and no `super()` | `class UserCreated` with the same constructor | Your form throws a `ReferenceError` at `new UserCreated(...)`. Section 4.1 gives three correct forms. |
+| `UserAggregateRoot` with `recordThat()` | Kept | |
+| `markActive(email)` | `markActive()` | The parameter was not used. |
+| No state in the aggregate | State and one `applyEvents(event)` method with `switch (event.constructor.name)` | Your request. Without state, the aggregate cannot apply a rule, for example "create a user one time only". |
+| `UserProjection extends EventConsumer` with `handle(event)` and `switch (event.constructor.name)` | Kept | |
+| `event.ulid()` | `event.meta.aggregateUlid` | It was not clear if `ulid()` is the ULID of the event or of the aggregate. Section 4.3. |
+| `UserAggregateRoot.load(ulid).create(...).markActive().save()` | `const user = await UserAggregateRoot.load(ulid);` then `await user.create(...).markActive().save();` | `load()` is async. Section 2 gives the options. |
+| Not shown | A setup file with `configure()` | The library must know the event classes and the consumers. Section 7. |
+| Not shown | `export { EventStore }` in the Worker entry, and a binding in `wrangler.jsonc` | Cloudflare needs both for a Durable Object. Section 8. |
+
+Draft 1 used `retrieve()`, `persist()`, one method for each event, `Projector`, `Reactor`, and a manual list of events. This draft removes all of them.
 
 ## 1. Scope
 
 | In scope | Out of scope |
 |---|---|
-| A SQLite-backed Durable Object keeps the events (the event store). | Snapshots |
+| A SQLite-backed Durable Object stores the events (the event store). | Snapshots |
 | Event classes with a payload | Replay tools |
 | Aggregate roots with ULID identifiers | Queues and background consumers |
 | An optional event store for each aggregate, for scale | Aggregate partials |
@@ -31,9 +36,17 @@ The model is [spatie/laravel-event-sourcing v7](https://spatie.be/docs/laravel-e
 
 A Worker can call a Durable Object only with an async call. Thus your code has two `await` keywords: one at `load()` and one at `save()`.
 
-All other library code is sync: event constructors, aggregate commands, `recordThat()`, and `applyEvents()`.
+All other calls are sync: your event constructors, your aggregate commands, your `applyEvents()` method, and `recordThat()`. If `applyEvents()` returns a promise, the library throws an error.
 
 There are no queues. `save()` stores the events, runs all consumers, and then returns. A `handle()` method can be sync or async. The library awaits each `handle()` call before it starts the next one.
+
+Your initial chain `UserAggregateRoot.load(ulid).create(...).markActive().save()` cannot run as written. `load()` returns a promise, and a promise has no `create()` method. There are three options:
+
+| Option | Syntax | Result |
+|---|---|---|
+| A. Two statements (used in this draft) | `const user = await UserAggregateRoot.load(ulid);` then `await user.create(...).markActive().save();` | Clear. You can read the state between the two statements. |
+| B. One statement | `await (await UserAggregateRoot.load(ulid)).create(...).markActive().save();` | Correct, but hard to read. |
+| C. Deferred load | `await UserAggregateRoot.load(ulid).create(...).markActive().save();` | Your exact chain. `load()` returns at once and records the command calls. `save()` loads the events, runs the commands, and stores the result. An error from a command, for example "The user exists already.", appears only at `save()`. The library needs a JavaScript `Proxy` for this. |
 
 ## 3. Complete example
 
@@ -130,6 +143,12 @@ export default class UserProjection extends EventConsumer {
 }
 ```
 
+The `users` table is part of your application, not of the library. For example:
+
+```sql
+CREATE TABLE users (ulid TEXT PRIMARY KEY, email TEXT NOT NULL, active INTEGER NOT NULL);
+```
+
 ### `src/event-sourcing.js` (setup file)
 
 Select one of the two forms. Section 7 compares them.
@@ -148,7 +167,7 @@ configure({
 import { configure } from 'durable-events';
 import UserProjection from './consumers/UserProjection.js';
 
-// Form 2: wrangler only. No list of events. A short list of consumers.
+// Form 2: no Vite necessary. No list of events. A short list of consumers.
 configure({
     events: (name) => import(`./events/${name}.js`),
     consumers: [UserProjection],
@@ -156,6 +175,8 @@ configure({
 ```
 
 ### `src/index.js` (Worker entry)
+
+`hashPassword()` is your own code, for example PBKDF2 with the Web Crypto API.
 
 ```js
 import './event-sourcing.js';
@@ -205,37 +226,51 @@ import { cloudflare } from '@cloudflare/vite-plugin';
 
 export default defineConfig({
     plugins: [cloudflare()],
+    build: {
+        // Keeps the class names. Section 7.4 gives the reason.
+        rolldownOptions: { output: { keepNames: true } },
+    },
 });
 ```
 
 ## 4. Events
 
-### 4.1 Why draft 1 had `super()`, and why draft 2 has no base class
+### 4.1 Why `super()`
 
-`super()` is a JavaScript rule, not a library rule. If a class extends another class and has its own constructor, the constructor must call `super()` before it uses `this`. If it does not, JavaScript throws a `ReferenceError`. PHP has no such rule, thus Spatie events do not need it.
+`super()` is a JavaScript rule, not a library rule. A constructor of a subclass must call `super()` before it uses `this` and before it returns. Your initial syntax, `class UserCreated extends Event { constructor(email) { this.email = email; } }`, thus throws this error at `new UserCreated(...)`:
 
-There are two correct forms:
+```
+ReferenceError: Must call super constructor in derived class before accessing 'this' or returning from derived constructor
+```
+
+PHP has no such rule. Thus Spatie events do not need it.
+
+There are three correct forms:
 
 | Form | Syntax | Result |
 |---|---|---|
-| A. Base class | `class UserCreated extends Event { constructor(email) { super(); this.email = email; } }` | One more line in each event with a payload. In Workers, `Event` is also a global class. If the import is missing, the class extends the runtime `Event`. |
-| B. Plain class (recommended) | `class UserCreated { constructor(email) { this.email = email; } }` | No `super()`, no import, no name conflict. |
+| A. Base class | `class UserCreated extends Event { constructor(email) { super(); this.email = email; } }` | One more line in each event with a payload. |
+| B. Plain class (used in this draft) | `class UserCreated { constructor(email) { this.email = email; } }` | No `super()`, no import. |
+| C. Base class, no constructor | `class UserCreated extends Event {}` and `new UserCreated({ email, passwordHash })` | No `super()`. The base constructor copies the object. The arguments have names, not positions. |
+
+In forms A and C, `Event` is also a global class in Workers. If the import is missing, the class extends the runtime `Event`, and the error is not clear.
 
 Form B works because the library does not need a base class to identify an event. Each class in the `events` folder is an event (section 7). The library adds the metadata to the object itself (section 4.3).
 
 ### 4.2 Rules for the payload
 
 - The payload is the set of own properties that the constructor sets.
-- Use only JSON values: string, number, boolean, `null`, arrays, and plain objects. The library throws an error for other values, for example `Date`, `Map`, `undefined`, or class instances. Keep a date as an ISO 8601 string.
-- The constructor runs only when you record the event. On load, the library makes the object without the constructor (`Object.create()`). Thus, do not put code in the constructor that must also run on load.
+- Use only JSON values: string, number, boolean, `null`, arrays, and plain objects. A date is an ISO 8601 string.
+- `recordThat()` checks the payload. If a value is not a JSON value, it throws an error. Examples: `Date`, `Map`, `undefined`, `NaN`, `Infinity`, a `bigint`, a function, or a class instance.
+- The constructor runs only when you record the event. On load, the library makes the object without the constructor (`Object.create()`). Thus, if code must also run on load, do not put that code in the constructor.
 - Do not use private fields (`#name`) in an event. An object from `Object.create()` does not have them.
-- The library freezes each event. A consumer cannot change an event.
-- The property name `meta` is reserved.
-- Do not put secrets in an event, for example a plain password. The store keeps each event for all time. Keep a hash.
+- The library freezes each event, and each array and object in its payload. A consumer cannot change an event.
+- The library reserves the property name `meta`.
+- Do not put a secret, for example a plain password, in an event. The event store keeps each event permanently. Store a hash of the password.
 
 ### 4.3 Metadata
 
-The library adds a read-only `meta` property to each event in `recordThat()` and in `load()`. The property is not enumerable. Thus it is not part of the payload.
+In `recordThat()` and in `load()`, the library adds a read-only `meta` property to each event. The property is not enumerable. Thus it is not part of the payload.
 
 | Property | Example | Description |
 |---|---|---|
@@ -243,21 +278,26 @@ The library adds a read-only `meta` property to each event in `recordThat()` and
 | `meta.type` | `'UserCreated'` | Stored event name |
 | `meta.aggregateType` | `'UserAggregateRoot'` | Class name of the aggregate |
 | `meta.aggregateUlid` | `'01JBW…'` | ULID of the aggregate |
-| `meta.version` | `2` | Position of the event in the stream of its aggregate: 1, 2, 3, and more |
-| `meta.createdAt` | `'2026-11-02T10:24:28.054Z'` | Time when `recordThat()` recorded the event (ISO 8601, UTC) |
+| `meta.version` | `2` | Position of the event among the events of its aggregate. The first event has version 1. |
+| `meta.createdAt` | `'2026-11-02T10:24:28.054Z'` | Time of `recordThat()`, in ISO 8601 and UTC |
 
-### 4.4 Event names
+In Workers, the clock does not move during code that does no I/O. Thus all events of one request can have the same `createdAt`. Use `meta.version` for the order of events.
 
-One name identifies an event in four places:
+### 4.4 Files and names
 
-- The class name: `UserCreated`.
-- The file name: `src/events/UserCreated.js`.
-- The `type` column in the event store.
-- The `case` labels in `applyEvents()` and `handle()`.
+The rules for the `src/events/` folder:
 
-The class name must be equal to the file name. The library makes sure of this and throws an error if they are different. This check also finds minified class names (section 7.4).
+- Each file has one class, as its default export: `export default class UserCreated`.
+- The class name is the same as the file name.
+- The folder has no other files and no subfolders.
 
-CAUTION: Do not rename an event class after the store has events of that class. The stored events keep the old name. `load()` then cannot find the class and throws an error.
+The class name identifies the event in three more places: the `type` column in the event store, `meta.type`, and the `case` labels in `applyEvents()` and `handle()`.
+
+The library checks that each class name is the same as its file name. If the names are not the same, the library throws an error. This check also finds class names that a minifier changed (section 7.4).
+
+The event store also keeps the class name of each aggregate (`aggregate_type`).
+
+CAUTION: If the event store has events of a class, do not rename that class. This applies to event classes and to aggregate classes. The stored events keep the old name. `load()` then cannot find the event class, or it finds a different aggregate type, and it throws an error.
 
 ## 5. Aggregates
 
@@ -265,50 +305,90 @@ CAUTION: Do not rename an event class after the store has events of that class. 
 
 | Member | Sync or async | Description |
 |---|---|---|
-| `static load(ulid)` | async | Loads all events of the aggregate and calls `applyEvents()` for each event. For a new ULID, it gives an empty aggregate with version 0. It throws an error if the value is not a valid ULID. |
+| `static load(ulid)` | async | Loads all events of the aggregate and calls `applyEvents()` for each event. For a new ULID, it returns an empty aggregate with version 0. |
 | `recordThat(event)` | sync | Adds the metadata, calls `applyEvents()`, and adds the event to the list of new events. Returns `this`. |
 | `save()` | async | Stores the new events, then runs the consumers. Returns `this`. |
 | `applyEvents(event)` | sync | You write this method. It changes the state for one event. |
 | `ulid` | getter | ULID of the aggregate |
 | `version` | getter | Version of the last applied event |
-| `static store` | property | `'shared'` (default) or `'per-aggregate'`. Refer to section 8.1. |
+| `static store` | property | `'shared'` (default) or `'per-aggregate'`. See section 8.1. |
+| `static binding` | property | Name of the Durable Object binding for this class. The default is the `binding` option of `configure()`. See section 8.1. |
 
-These names are reserved in an aggregate: `load`, `recordThat`, `save`, `applyEvents`, `ulid`, `version`, and `store`.
+The library reserves these names in an aggregate: `load`, `recordThat`, `save`, `applyEvents`, `ulid`, `version`, `store`, and `binding`.
 
 The method gets one event. Thus `applyEvent` (singular) is a more exact name. This draft keeps your name, `applyEvents`.
 
-### 5.2 Rules for `applyEvents()`
+`load()` accepts only a valid ULID: 26 characters, capital Crockford base32 letters and digits, and a first character from 0 to 7. The library does not change the case. If the value is not valid, `load()` throws an error.
 
+For a new ULID, `load()` still calls the event store one time, and it reads 0 rows. This keeps one syntax for new and existing aggregates, as in your initial syntax. With `'per-aggregate'`, this call also makes the Durable Object instance.
+
+### 5.2 Rules for an aggregate
+
+- Make an aggregate only with `load()`. Do not use `new UserAggregateRoot()`.
+- Do not give an aggregate a constructor with parameters. `load()` makes the object with `new this()`. Then it calls `applyEvents()` for each event. Thus your field values (`email = null`) are set before the events are applied.
 - Only `applyEvents()` changes the state. A command must not change the state directly. Thus `load()` builds the same state again from the events.
 - `recordThat()` calls `applyEvents()` immediately. Thus the next command in a chain sees the new state. In `create(...).markActive()`, the `markActive()` command sees the `email` that `create()` set.
-- An event that has no `case` changes nothing. This is correct for events that do not change the state.
-- A `case` label with a typo never matches, and no error occurs. Keep the labels equal to the file names.
+- If `applyEvents()` has no `case` for an event, the event changes nothing. This behavior is correct for an event that does not change the state.
+- If a `case` label has a typo, the label never matches, and no error occurs. Make each label the same as the file name.
+
+An alternative to the class name: `switch (event.constructor) { case UserCreated: ... }`. Then a typo gives a `ReferenceError`, and a minifier cannot change the result. The cost: each aggregate and consumer imports the event classes that it uses. The aggregate in section 3 imports them already.
 
 ### 5.3 What `save()` does
 
 1. If there are no new events, `save()` returns immediately.
-2. It sends the new events and the expected version to the event store, in one call.
+2. It sends all new events and the expected version to the event store, in one call.
 3. The event store starts one SQLite transaction. It makes sure that the last stored version is equal to the expected version. Then it inserts the events.
-4. If the versions are not equal, the event store inserts nothing, and `save()` throws a `ConcurrencyError`.
-5. `save()` calls `handle()` of each consumer, for each new event, in the run order (section 6.2).
-6. `save()` returns the aggregate.
+4. If the versions are not equal, the event store inserts nothing. `save()` then throws a `ConcurrencyError`, and the new events stay in the aggregate.
+5. If the event store inserted the events, the aggregate clears its list of new events.
+6. For each new event, in version order, `save()` calls `handle()` of each consumer, in run order (section 6.2).
+7. `save()` returns the aggregate.
+
+If a consumer throws an error in step 6, `save()` stops. The other consumers do not get this event, and no consumer gets the later events. `save()` then throws a `ConsumerError`:
+
+- `error.cause` is the original error.
+- `error.event` is the event.
+- `error.consumer` is the class name of the consumer.
+
+The events stay stored. Do not run the command again: the aggregate has the new state already. Log `error.event.meta.id`.
+
+```js
+import { ConcurrencyError, ConsumerError } from 'durable-events';
+
+try {
+    const user = await UserAggregateRoot.load(userUlid);
+    await user.markActive().save();
+} catch (error) {
+    if (error instanceof ConcurrencyError) {
+        // Nothing is stored. Load the aggregate and run the command again, or return 409.
+        return new Response('Conflict', { status: 409 });
+    }
+
+    if (error instanceof ConsumerError) {
+        // The events are stored. A read model is out of date.
+        console.error(error.consumer, error.event.meta.id, error.cause);
+        return new Response('Accepted', { status: 202 });
+    }
+
+    throw error;
+}
+```
 
 ## 6. Event consumers
 
 ### 6.1 `handle(event)`
 
 - Each consumer extends `EventConsumer` and has one method: `handle(event)`.
-- Each consumer gets all events. It ignores an event that has no `case`.
-- `handle()` gets only events that the library recorded or loaded. Thus the check "is this an event?" from your first draft is not necessary.
-- At setup, the library makes sure that each consumer extends `EventConsumer`. Thus a wrong file in the `consumers` folder gives a clear error at start-up.
-- The library makes one instance of each consumer. Thus a consumer must not keep state between requests. To get bindings, import `env` from `cloudflare:workers`.
+- Each consumer gets all new events that `save()` stored. If `handle()` has no `case` for an event, the consumer ignores that event.
+- `handle()` gets only events that the library recorded. Thus the check "is this an event?" from your initial syntax is not necessary.
+- At start-up, the library checks that each consumer extends `EventConsumer`. Thus a wrong file in the `consumers` folder causes a clear error at start-up.
+- The library makes one instance of each consumer at start-up. Thus a consumer must not keep state between requests, and its constructor must not do I/O. To get bindings, import `env` from `cloudflare:workers`.
 
 ### 6.2 Run order
 
-- Form 1 (Vite): the order of the file paths. Vite sorts them by character code: digits, then capital letters, then small letters.
-- Form 2 (wrangler): the order of the `consumers` array.
+- If `consumers` is an array, the consumers run in the order of the array. This works in both forms.
+- If `consumers` is a Vite glob object, the consumers run in the order of their file paths. Vite sorts the paths by character code: digits, then capital letters, then small letters.
 
-A consumer must not depend on the result of another consumer. If a consumer needs more data, it reads the event, or it loads the aggregate.
+Put consumers with side effects, for example an email, after the consumers that write read models. If the order matters and you use Vite, give an array.
 
 ### 6.3 Projectors and reactors: the evaluation
 
@@ -320,25 +400,29 @@ In Spatie, the two types have three differences:
 | On replay | Runs again | Does not run |
 | Run order | First | After all projectors |
 
-This library has no replay. Thus only the run order is different. One `EventConsumer` type is simpler, and the rule in section 6.2 removes the need for a fixed order.
+This library has no replay. Thus two differences stay: the job and the run order. One `EventConsumer` type is simpler, and you control the order (section 6.2).
 
-If you add replay later, the library must know which consumers it can run again. A static property is sufficient then, for example `static replay = false`.
+The run order matters if a consumer fails. A side effect that ran already, for example an email, stays. Thus put consumers with side effects last.
+
+If you add replay later, the library must know which consumers it can run again. In that case, a static property is enough, for example `static replay = false`.
 
 ## 7. Discovery of event classes
+
+Short answer: yes, your syntax works with Vite globs. Then you need no list of events and no list of consumers. The tests in section 7.2 confirm this. The cost: each build must use Vite, also in continuous integration (CI). If you do not want Vite, form 2 keeps one list: the consumers.
 
 ### 7.1 Why the library needs the event classes
 
 The `src/events/index.js` file of draft 1 was not a map from events to consumers. It had a different job.
 
-The event store keeps an event as text: a name (`'UserCreated'`) and a JSON payload. On `load()`, the library must make a `UserCreated` object again. Only then does `event.constructor.name` work in `applyEvents()`. Thus the library needs a map from each name to its class.
+The event store keeps an event as text: a name (`'UserCreated'`) and a JSON payload. On `load()`, the library must make a `UserCreated` object again. `event.constructor.name` works in `applyEvents()` only after the library makes this object. Thus the library needs a map from each name to its class.
 
-A Worker has no file system at run time. The bundler adds only the files that the code imports. Thus some code must import each event class. There are three ways to do this:
+At run time, a Worker sees only the modules in its bundle. The bundler adds only the files that the code imports. Thus some code must import each event class. There are three ways to do this:
 
 | Way | Build tool | Event list | Consumer list |
 |---|---|---|---|
 | Manual imports (draft 1) | Any | Yes, one line for each event | Yes |
-| Form 1: `import.meta.glob()` | Vite only | No | No |
-| Form 2: `import()` with a template string | wrangler (esbuild) | No | Yes, one line for each consumer |
+| Form 1: `import.meta.glob()` | Vite only | No | No (optional array, section 6.2) |
+| Form 2: `import()` with a template string | Wrangler (tested). The Vite documentation also lists this syntax (not tested). | No | Yes, one line for each consumer |
 
 ### 7.2 Form 1: Vite globs
 
@@ -351,34 +435,36 @@ Vite replaces this call at build time with imports of all matching files. The re
 Tested results (Vite 8.3.5, @cloudflare/vite-plugin 1.67.0):
 
 - It works in `vite dev`, in `vite build`, in `vite preview`, and in Vitest with `@cloudflare/vitest-plugin`.
-- The SQLite Durable Object works with the plugin.
+- The example of section 3, with the SQLite event store, works in `vite dev`.
 - In `vite dev`, a new file in the folder is available on the next request, without a restart.
-- The keys are sorted by file path.
-- To deploy, run `vite build`, then `wrangler deploy`. Wrangler reads the configuration that Vite writes to `dist/`.
+- Vite sorts the keys by file path.
+- To deploy, run `vite build`. Then run `wrangler deploy`. Wrangler reads the configuration that Vite writes to `dist/`.
 
 Limits:
 
-- `import.meta.glob()` is a Vite function. Wrangler does not change it and does not show an error at build time. At run time, the call throws a `TypeError`. Thus form 1 needs Vite for each build, also in CI.
+- `import.meta.glob()` is a Vite function. Wrangler does not change it and does not show an error at build time. At run time, the call throws a `TypeError`. Thus form 1 needs Vite for each build.
 - Vite is a second build tool. Your project gets one more configuration file and one more dependency.
 
-### 7.3 Form 2: wrangler and a template string
+### 7.3 Form 2: a template string
 
 ```js
 events: (name) => import(`./events/${name}.js`),
 ```
 
-The esbuild bundler of wrangler finds all files that match `./events/*.js` at build time and adds them to the bundle. At run time, the library loads a class by its stored name.
+The function gets an event name and returns the module of that event. The library uses the default export of the module.
+
+The esbuild bundler of wrangler finds all files that match `./events/**/*.js` at build time and adds them to the bundle. This includes subfolders. At run time, the library loads a class by its stored name.
 
 Tested results (wrangler 4.156.1, esbuild 0.28.2):
 
 - The bundle has all files from the `events` folder.
-- It works in `wrangler dev` with the default configuration.
+- The example of section 3 works in `wrangler dev`.
 - For a missing file, the error is `Module not found in bundle: ./events/Nope.js`.
 
 Limits:
 
 - This form loads one file for each known name. It cannot list all files. Thus it does not work for consumers, and form 2 has a short list of consumers.
-- `save()` loads the class of each new event through the same function before it stores the event. Thus the library cannot store an event that `load()` cannot find later.
+- The function is async, and `recordThat()` is sync. Thus `recordThat()` cannot check the class. Before `save()` stores an event, it loads the class through the same function and checks it. Thus the event store cannot get an event that `load()` cannot find later.
 
 ### 7.4 Minification and class names
 
@@ -386,28 +472,37 @@ Limits:
 
 | Build | Class names |
 |---|---|
-| wrangler, default | Kept |
-| wrangler, `"minify": true` | Kept, because `keep_names` is `true` by default |
-| wrangler, `"minify": true` and `"keep_names": false` | Changed, for example to `f`. The new names are different in each build. |
+| Wrangler, default | Kept |
+| Wrangler, `"minify": true` | Kept, because `keep_names` is `true` by default |
+| Wrangler, `"minify": true` and `"keep_names": false` | Changed, for example to `f`. The names depend on the rest of the bundle, and they can change after a code change. |
 | Vite, default | Kept. The Worker build is not minified. |
 | Vite, `build.minify: true` | Changed, for example to `t` |
 | Vite, `build.minify: true` and `build.rolldownOptions.output.keepNames: true` | Kept |
 
-CAUTION: Do not set `"keep_names": false` in wrangler. If you minify with Vite, also set `keepNames: true`. If not, the library stores events under random names, and `load()` cannot find them later.
+Without `keepNames`, Vite can also rename a class if two modules use the same name. This is a known bundler behavior. The tests did not cover it. Thus the Vite configuration in section 3 always sets `keepNames: true`.
 
-The check in section 4.4 (class name equal to file name) finds this error at start-up (form 1) or in `save()` (form 2), before the store gets an event.
+CAUTION: Do not set `"keep_names": false` in wrangler. In Vite, always set `keepNames: true`. Changed class names break the event names.
+
+Two checks find changed class names before the event store gets an event:
+
+1. At start-up, `configure()` compares the names of its own classes with the real names, for example `AggregateRoot.name` with `'AggregateRoot'`. The library is in the same bundle as your code. Thus, if the minifier changed your class names, it also changed these names. This check works in both forms.
+2. The check of section 4.4 compares each event class name with its file name. In form 1, it runs at start-up. In form 2, it runs in `save()`.
 
 ### 7.5 Recommendation
 
-- The library itself does not depend on Vite. The `events` option accepts a function or an object. The `consumers` option accepts an array or an object.
-- If your project uses Vite already, or you want no lists at all, use form 1.
-- If you want only wrangler, use form 2. You then keep one short list: the consumers.
+- The library itself does not depend on Vite. The `events` option accepts a glob object or a function. The `consumers` option accepts a glob object or an array.
+- If your project uses Vite already, or you want no lists, use form 1.
+- If wrangler is your only build tool, use form 2. You then keep one short list: the consumers.
 
 ## 8. Event store
 
-### 8.1 Switch the event store of an aggregate
+### 8.1 Select the event store of an aggregate
 
-Each aggregate class selects its event store with a static property:
+"Another event store" can mean three things:
+
+1. Another instance of the same Durable Object, with `static store`. The rest of this section explains it.
+2. Another Durable Object binding, with `static binding = 'ORDER_EVENTS'`. Use this if one aggregate class must have its own Durable Object class or its own limits.
+3. Another kind of store, for example an in-memory store for tests. The implementation plan will define it.
 
 ```js
 export default class OrderAggregateRoot extends AggregateRoot {
@@ -422,19 +517,19 @@ The library selects the Durable Object instance by name:
 | `'shared'` (default) | `'shared'` | One for all aggregates with `'shared'` |
 | `'per-aggregate'` | The aggregate ULID | One for each aggregate |
 
-Both values use the same Durable Object class, the same binding, and the same table.
+If the value is not `'shared'` or `'per-aggregate'`, the library throws an error. Both values use the same Durable Object class, the same binding, and the same table.
 
 | | `'shared'` | `'per-aggregate'` |
 |---|---|---|
-| Cloudflare limits | About 1,000 requests each second and 10 GB, for all these aggregates together | About 1,000 requests each second and 10 GB, for each aggregate |
+| Cloudflare limits | A soft limit of about 1,000 requests each second, and 10 GB on the Workers Paid plan, for all these aggregates together | The same limits for each aggregate |
 | Order of events | One global order (`sequence`) | Order in one aggregate only |
-| Read all events later, for example for a new consumer | Possible. All events are in one table. | Not possible from the store alone. Cloudflare cannot list Durable Object instances. You need the ULIDs from another source, for example a D1 read model. |
+| Read all events later, for example for a new consumer | Easy. All events are in one table. | Harder. A Worker cannot list Durable Object instances through its binding. The Cloudflare REST API lists the object IDs, but not the names. A one-time script with an API token can read each instance. |
 
-Each command needs two calls to the event store: `load()` and `save()`. Thus one shared store gives about 500 commands each second.
+Each command needs two calls to the event store: `load()` and `save()`. Thus one shared event store can process at most about 500 commands each second. This number comes from the soft limit. The tests did not measure it.
 
 Start with `'shared'`. Use `'per-aggregate'` for an aggregate class with many requests or many events. Cloudflare recommends one Durable Object for each entity, not one global object ([Rules of Durable Objects](https://developers.cloudflare.com/durable-objects/best-practices/rules-of-durable-objects/)).
 
-CAUTION: Do not change `static store` for an aggregate class that has stored events. The library does not move events. After the change, `load()` reads from the other instance, and the aggregates look empty. To move the events, you must copy them with a one-time script. The library does not include this script.
+CAUTION: If an aggregate class has stored events, do not change its `static store` or `static binding`. The library does not move events. After the change, `load()` reads from the other instance, and the aggregates look empty. To move the events, you must copy them with a one-time script. The library does not include this script.
 
 ### 8.2 Schema
 
@@ -456,10 +551,10 @@ CREATE TABLE IF NOT EXISTS events (
 
 | Part | Job |
 |---|---|
-| `sequence` | Gives one order to all events in the instance. It is an alias for the SQLite row ID, thus it needs no extra index. |
+| `sequence` | Gives one order to all events in the instance. It is an alias for the SQLite row ID. Thus it needs no extra index. |
 | `UNIQUE (aggregate_ulid, version)` | Makes `load()` fast: SQLite reads only the rows of one aggregate. It also stops two events with the same version. |
 | `id` | Has no index. A ULID is unique, and each index adds one written row for each event. |
-| `payload` | JSON text. SQLite JSON functions, for example `json_extract()`, can read it in an ad hoc query. |
+| `payload` | JSON text. SQLite JSON functions, for example `json_extract()`, can read it in a manual query. |
 
 ### 8.3 Durable Object class
 
@@ -467,13 +562,6 @@ The library exports this class. Your Worker entry exports it again (section 3).
 
 ```js
 import { DurableObject } from 'cloudflare:workers';
-
-class ConcurrencyError extends Error {
-    constructor(message) {
-        super(message);
-        this.name = 'ConcurrencyError';
-    }
-}
 
 export class EventStore extends DurableObject {
     constructor(ctx, env) {
@@ -498,8 +586,9 @@ export class EventStore extends DurableObject {
                 .exec('SELECT COALESCE(MAX(version), 0) AS last FROM events WHERE aggregate_ulid = ?', aggregateUlid)
                 .one();
 
+            // A version conflict is a normal result, not an error.
             if (last !== expectedVersion) {
-                throw new ConcurrencyError(`Expected version ${expectedVersion}, found ${last}.`);
+                return { stored: false, lastVersion: last };
             }
 
             for (const event of events) {
@@ -509,39 +598,27 @@ export class EventStore extends DurableObject {
                 );
             }
 
-            return sql.exec('SELECT MAX(sequence) AS sequence FROM events').one().sequence;
+            return { stored: true, lastVersion: last + events.length };
         });
     }
 }
 ```
 
-Tested results (wrangler 4.156.1, local workerd, compatibility date 2026-10-01):
+Tested results (wrangler 4.156.1, local workerd, compatibility dates 2026-10-01 and 2026-11-01):
 
 - The sync `CREATE TABLE IF NOT EXISTS` in the constructor works. The rows stay after a restart.
-- `load()` gives a plain array of rows in version order.
-- If `append()` throws, `transactionSync()` removes all rows of that call. The `sequence` values are not used up.
+- `load()` returns a plain array of rows in version order.
+- If an `INSERT` fails, `transactionSync()` removes all rows of that call. A failed call does not use a `sequence` value.
 - `load()` and `append()` are sync methods. The Worker still gets a value that it can `await`.
 
-### 8.4 Errors over RPC
+### 8.4 Why `append()` returns a result for a conflict
 
-With a compatibility date of 2026-04-21 or later, Workers RPC keeps the `name` and the `message` of an error. It does not keep the class. In the Worker, `error.name` is `'ConcurrencyError'`, but `error instanceof ConcurrencyError` is `false`.
+The tested version of `append()` threw an error for a version conflict. This draft returns `{ stored: false }` instead, for two reasons:
 
-Thus `save()` examines `error.name` and throws the `ConcurrencyError` class of the library again. Then your code can use `instanceof`:
+- Workers RPC keeps the `name` of an error only with a compatibility date of 2026-04-21 or later. It never keeps the class. A returned value does not depend on the compatibility date.
+- Each thrown error from a Durable Object shows as an uncaught error in the logs. A version conflict is a normal result.
 
-```js
-import { ConcurrencyError } from 'durable-events';
-
-try {
-    const user = await UserAggregateRoot.load(userUlid);
-    await user.markActive().save();
-} catch (error) {
-    if (error instanceof ConcurrencyError) {
-        return new Response('Conflict', { status: 409 });
-    }
-
-    throw error;
-}
-```
+`save()` reads the result. If `stored` is `false`, it throws the `ConcurrencyError` class of the library. Then your code can use `instanceof` (section 5.3).
 
 ### 8.5 Cost
 
@@ -552,10 +629,18 @@ Tested in local workerd, with the billing rules of the [Durable Objects pricing 
 | `load()` of an aggregate with N events | N + 1 | 0 |
 | `load()` of a new aggregate | 0 | 0 |
 | `append()`, for each event | 0 | 2 (the row and the `UNIQUE` index) |
+| `append()`, the version check, one time for each call | Some rows. The tests did not measure this number for an existing aggregate. | 0 |
 
 The Workers Paid plan includes 25 billion rows read and 50 million rows written each month.
 
-### 8.6 Schema changes in the future
+### 8.6 Size limits
+
+- One row can have a maximum of 2 MB. Thus the JSON payload of one event must be less than about 2 MB.
+- One RPC call can have a maximum of 32 MiB. Thus all new events of one `save()` must be less than 32 MiB together.
+
+`save()` sends all new events in one call, because one call is one transaction with one version check. If an event or the batch is too large, `save()` throws an error and stores nothing.
+
+### 8.7 Schema changes in the future
 
 Durable Object SQLite does not allow `PRAGMA user_version`. The test gave `not authorized: SQLITE_AUTH`. If the schema changes in a later version of the library, a small migrations table must keep the schema version. The Cloudflare documentation recommends this.
 
@@ -568,14 +653,15 @@ Durable Object SQLite does not allow `PRAGMA user_version`. The test gave `not a
 | `EventStore` | class | The Durable Object. Export it from your Worker entry. |
 | `configure(options)` | function | Gives the events and the consumers to the library |
 | `ulid()` | function | Makes a new ULID |
-| `ConcurrencyError` | class | Error from `save()` |
+| `ConcurrencyError` | class | Error from `save()`: another request stored events first. Nothing is stored. |
+| `ConsumerError` | class | Error from `save()`: a consumer failed. The events are stored. |
 
 `configure()` options:
 
 | Option | Default | Description |
 |---|---|---|
-| `events` | (required) | A glob object (form 1), or a function that loads a class by name (form 2) |
-| `consumers` | `[]` | A glob object (form 1), or an array of classes (form 2) |
+| `events` | (required) | A Vite glob object (form 1), or a function that gets an event name and returns `import()` of its file (form 2). The library uses the default export. |
+| `consumers` | `[]` | A Vite glob object, or an array of consumer classes |
 | `binding` | `'EVENT_STORE'` | Name of the Durable Object binding in the Wrangler configuration |
 
 The library gets the binding through `import { env } from 'cloudflare:workers'`. Thus `load()` has no `env` parameter.
@@ -583,41 +669,67 @@ The library gets the binding through `import { env } from 'cloudflare:workers'`.
 ## 10. Things that you can miss
 
 1. **Concurrency.** Two requests can change the same aggregate at the same time. The version check in `save()` stops the second request.
-2. **Typos in `case` labels.** A `case` label with a typo never matches, and no error occurs. Unit tests for each aggregate and consumer find these errors.
-3. **Payload changes in the future.** There is no upcaster. Add new fields only, and give each new field a default value in `applyEvents()` and `handle()`. Do not rename or remove a field. For a large change, make a new event class.
-4. **A consumer error after the events are stored.** There is no queue and no replay. Thus a failed consumer leaves the read model out of date, and there is no automatic repair. The same occurs if the Worker stops after the store call and before the consumers finish. To decrease this risk:
-   - Make consumers idempotent, for example with `INSERT ... ON CONFLICT DO UPDATE`.
+2. **Typos in `case` labels.** If a `case` label has a typo, the label never matches, and no error occurs. Unit tests for each aggregate and consumer find these errors. Section 5.2 gives an alternative.
+3. **Payload changes in the future.** There is no upcaster (a tool that changes an old event to the new format). Add new fields only. Give each new field a default value in `applyEvents()`. Do not rename or remove a field. For a large change, make a new event class.
+4. **A consumer error after the events are stored.** There is no queue and no replay. Thus a failed consumer leaves the read model out of date, and there is no automatic repair. The same problem occurs if the Worker stops after the call to the event store and before the consumers finish. To decrease this risk:
+   - Make each consumer safe to run again for the same event, for example with `INSERT ... ON CONFLICT DO UPDATE`.
    - Log the event ID (`meta.id`) of each failure.
-   - Keep `'shared'` as the default store. Then a small replay function is easy to add later.
-5. **Personal data.** Events are permanent. You cannot delete an email address from an event. Keep personal data in events to a minimum.
-6. **Tests.** A small in-memory event store lets you test aggregates without a Durable Object. For integration tests, use the Cloudflare Vitest integration (`@cloudflare/vitest-plugin`).
-7. **Custom metadata.** An audit trail often needs the user that started the action, or a request ID. A possible later addition: `recordThat(event, { actorUlid })`, kept in `event.meta.custom`.
+   - Use the default event store, `'shared'`. Then a small replay function is easy to add later.
+5. **Personal data.** Events are permanent. You cannot delete an email address from an event. Put as little personal data in events as you can.
+6. **Tests.** The implementation plan will define an in-memory store for unit tests. For integration tests, use the Cloudflare Vitest integration (`@cloudflare/vitest-plugin`).
+7. **Custom metadata.** An audit trail often needs the user that started the action, or a request ID. A possible later addition: `recordThat(event, { actorUlid })`. The library then stores the value in `event.meta.custom`.
 
 ## 11. What other libraries do
 
-| Library | Event-to-handler map | What this plan copies | Source |
+| Library | Event-to-method map | What this plan copies | Source |
 |---|---|---|---|
 | Spatie v7 (PHP) | PHP type hints | `recordThat()`. Apply on record. The version check (`CouldNotPersistAggregate`). | [docs](https://spatie.be/docs/laravel-event-sourcing/v7/using-aggregates/writing-your-first-aggregate), [code](https://github.com/spatie/laravel-event-sourcing) |
 | NestJS CQRS | `'on' + event.constructor.name` | The class name as the event name | [code](https://github.com/nestjs/cqrs/blob/master/src/mixins/with-aggregate-root.mixin.ts) |
-| Emmett | A `switch` on `event.type` in one `evolve()` function | One entry point with a `switch`. Metadata apart from the payload. | [repo](https://github.com/event-driven-io/emmett) |
+| Emmett | A `switch` on `event.type` in one `evolve()` function | One entry point with a `switch`. Metadata separate from the payload. | [repo](https://github.com/event-driven-io/emmett) |
 | Emmett Durable Objects sample | The command logic runs inside the Durable Object. | Not copied. This is the "no await inside" model, which you did not select. | [sample](https://github.com/event-driven-io/emmett/blob/main/samples/cloudflare/durable-objects/README.md) |
 | Castore | A `switch` on `type` in one reducer | One entry point with a `switch`. The shape of the metadata. | [repo](https://github.com/castore-dev/castore) |
 | Event sourcing on Cloudflare (Kieran Gray) | One Durable Object for each aggregate | The warnings about the limits, and the gap between the store call and the side effects | [article](https://kgdev.me/posts/event-sourcing-cloudflare/) |
 
 ## 12. Decisions for you
 
-| # | Question | Recommendation | Alternative |
+| # | Question | Used in this draft | Alternative |
 |---|---|---|---|
-| 1 | Event class | Plain class, no base class (form B in section 4.1) | `extends Event` with `super()` |
-| 2 | Discovery | Form 1 (Vite globs) if you use Vite. If not, form 2. | Manual imports |
-| 3 | Name of the aggregate method | `applyEvent` (singular) | `applyEvents` (your name, used in this draft) |
-| 4 | Access to metadata | `event.meta.aggregateUlid` | Methods, for example `event.ulid()`. They need a base class (form A). |
-| 5 | Default event store | `'shared'` | `'per-aggregate'` |
+| 1 | Event class (section 4.1) | Form B: plain class | Form A: `extends Event` with `super()`. Form C: `extends Event` with an object payload. |
+| 2 | Discovery (section 7) | Form 1 if you use Vite. If not, form 2. | Manual imports |
+| 3 | The `load()` chain (section 2) | Option A: two statements | Option C: your exact chain, with a deferred load |
+| 4 | Access to metadata (section 4.3) | `event.meta.aggregateUlid` | Methods, for example `event.ulid()`. They need a base class (form A or C). |
+| 5 | Event names in a `switch` (section 5.2) | `event.constructor.name`, your choice | `event.constructor` with class references. A typo then gives an error. |
+| 6 | Default event store (section 8.1) | `'shared'` | `'per-aggregate'` |
 
 ## 13. Points for the implementation plan
 
-- The behavior when a consumer throws an error: stop at the first error (recommended), or run all consumers and then throw one `AggregateError`.
-- The ULID library: `ulid` 3.x with `monotonicFactory()`. It uses `crypto.getRandomValues()`, which Workers supports.
-- The limits of Durable Object SQLite: 2 MB for each row and 100 KB for each SQL statement. `save()` must split a large batch of events.
-- A guard in `load()`: throw an error if the stored aggregate type is not equal to the class.
-- The package format: ES modules only, with `cloudflare:workers` as the only runtime import.
+- The ULID library: `ulid` 3.x with `monotonicFactory()`. Its browser build uses `crypto.getRandomValues()`, which Workers supports. The package must use this build, or include a copy of it.
+- The package format: ES modules only. Runtime imports: `cloudflare:workers` and `ulid`.
+- A guard in `load()`: if the stored aggregate type is not the same as the class, throw an error.
+- The in-memory store for tests (section 10.6).
+- The deferred load, if you select option C in section 2.
+
+## 14. How this plan was tested
+
+All tests ran locally on 2026-11-02. Nothing was deployed to Cloudflare.
+
+| Tool | Version |
+|---|---|
+| wrangler | 4.156.1 (esbuild 0.28.2) |
+| Vite | 8.3.5 (Rolldown 1.2.16), @cloudflare/vite-plugin 1.67.0 |
+| Vitest | 5.0.5, @cloudflare/vitest-plugin 1.4.12 |
+| workerd (local) | 1.20261101.1 |
+
+A small throwaway prototype of the library ran the example of section 3, in `wrangler dev` (form 2) and in `vite dev` (form 1). These checks passed:
+
+- A new user: HTTP 201. The event store has 2 events, and the D1 row has `active = 1`.
+- A second `markActive()` on an active user records no event.
+- Two copies of one aggregate: the second `save()` throws, and `error instanceof ConcurrencyError` is `true`.
+- `static store = 'per-aggregate'` stores the events in a different instance.
+- A minified build with the default `keep_names` works.
+- A Vite build with `minify: true` and no `keepNames` stops at start-up with the name check error. No event is stored.
+
+Two points of this draft come from the review after these tests and are not tested yet:
+
+- `append()` returns a result for a version conflict. The tested version threw an error.
+- The start-up check of the library class names (section 7.4). The prototype confirmed only that these names change when `keep_names` is `false`.
