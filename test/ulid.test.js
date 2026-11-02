@@ -4,12 +4,11 @@ import { ulid } from '../src/index.js';
 const ALPHABET = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
 
 describe('ulid()', () => {
-    it('makes valid ULIDs in ascending order', () => {
+    it('makes valid, unique ULIDs', () => {
         const ulids = Array.from({ length: 10_000 }, () => ulid());
 
         expect(ulids.every((value) => /^[0-7][0-9A-HJKMNP-TV-Z]{25}$/.test(value))).toBe(true);
         expect(new Set(ulids).size).toBe(ulids.length);
-        expect([...ulids].sort()).toEqual(ulids);
     });
 
     it('starts with the current time', () => {

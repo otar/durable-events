@@ -15,11 +15,15 @@ The design is in [docs/syntax-plan.md](docs/syntax-plan.md).
 npm install github:otar/durable-events
 ```
 
-The setup below uses Vite with `@cloudflare/vite-plugin`. Vite finds the event and consumer files, thus you keep no lists.
+```bash
+npm install -D vite @cloudflare/vite-plugin wrangler
+```
+
+Your `package.json` must have `"type": "module"`. Vite finds the event and consumer files, thus you keep no lists. For a project without Vite, see [Without Vite](#without-vite).
 
 ## Setup
 
-`wrangler.jsonc`:
+`wrangler.jsonc` (the D1 database is for the read model of the example):
 
 ```jsonc
 {
@@ -29,7 +33,8 @@ The setup below uses Vite with `@cloudflare/vite-plugin`. Vite finds the event a
     "durable_objects": {
         "bindings": [{ "name": "EVENT_STORE", "class_name": "EventStore" }]
     },
-    "migrations": [{ "tag": "v1", "new_sqlite_classes": ["EventStore"] }]
+    "migrations": [{ "tag": "v1", "new_sqlite_classes": ["EventStore"] }],
+    "d1_databases": [{ "binding": "DB", "database_name": "my-app", "database_id": "<id>" }]
 }
 ```
 
@@ -42,7 +47,8 @@ import { defineConfig } from 'vite';
 export default defineConfig({
     plugins: [cloudflare()],
     build: {
-        // The class names are the event names in the event store. Keep them.
+        // The class names are the event names in the event store.
+        // This option keeps them, also if you minify.
         rolldownOptions: { output: { keepNames: true } },
     },
 });
@@ -58,6 +64,8 @@ configure({
     consumers: import.meta.glob('./consumers/*.js', { eager: true, import: 'default' }),
 });
 ```
+
+If your Durable Object binding has a different name, add the option `binding: 'MY_BINDING'`.
 
 ## Events
 
@@ -78,7 +86,9 @@ export default class UserCreated {
 export default class UserMarkedActive {}
 ```
 
-Use only JSON values in a payload. The library adds a read-only `event.meta`: `eventUlid`, `type`, `aggregateType`, `aggregateUlid`, `version`, and `createdAt`.
+Use only JSON values in a payload: strings, finite numbers, booleans, `null`, arrays, and plain objects. `undefined` is not a JSON value. The library adds a read-only `event.meta`: `eventUlid`, `type`, `aggregateType`, `aggregateUlid`, `version`, and `createdAt`.
+
+CAUTION: Do not rename an event class or an aggregate class after the event store has its events. The stored events keep the old name.
 
 ## Aggregates
 
@@ -154,6 +164,12 @@ export default class UserProjection extends EventConsumer {
 }
 ```
 
+This consumer needs the `users` table in D1:
+
+```bash
+npx wrangler d1 execute DB --local --command "CREATE TABLE users (ulid TEXT PRIMARY KEY, email TEXT NOT NULL, active INTEGER NOT NULL)"
+```
+
 ## Use
 
 ```js
@@ -191,6 +207,22 @@ export default {
 2. It calls `handle()` of each consumer for each new event.
 3. It returns the aggregate.
 
+## Run and deploy
+
+```bash
+npx vite dev
+```
+
+```bash
+npx vite build && npx vite preview
+```
+
+```bash
+npx vite build && npx wrangler deploy
+```
+
+`wrangler deploy` uses the configuration that `vite build` writes to `dist/`. Before the first deploy, create the D1 database and put its ID in `wrangler.jsonc`.
+
 ## Event store modes
 
 ```js
@@ -213,11 +245,29 @@ CAUTION: Select the mode of each class before production. The library does not m
 
 After a `ConsumerError`, do not run the command again. Log `error.event.meta.eventUlid`.
 
+If the Worker does not start and the error says that "the build tool changed the class names", set `keepNames` (Vite) or remove `"keep_names": false` (wrangler). A second message about a missing `EventStore` export comes from the same cause.
+
 ## Limits
 
-- The payload of one event must be less than 1.9 MB.
-- All new events of one `save()` must be less than 30 MiB.
-- `load()` reads all events of an aggregate. There are no snapshots. Thus keep each aggregate small.
+- The payload of one event must be 1,900,000 bytes or less.
+- The new events of one `save()` must be less than 32 MiB together. This is a limit of Cloudflare RPC.
+- `load()` reads all events of an aggregate in one call, with the same 32 MiB limit. There are no snapshots. Thus keep each aggregate small.
+
+## Without Vite
+
+Wrangler alone cannot find files. Give the events as a function, and the consumers as an array:
+
+```js
+import { configure } from 'durable-events';
+import UserProjection from './consumers/UserProjection.js';
+
+configure({
+    events: (name) => import(`./events/${name}.js`),
+    consumers: [UserProjection],
+});
+```
+
+The consumers run in the order of the array. Do not set `"keep_names": false` in `wrangler.jsonc`.
 
 ## Tests
 

@@ -3,10 +3,10 @@ import { ConcurrencyError, ConsumerError } from './errors.js';
 import { payloadOf, rebuild, seal } from './events.js';
 import { isUlid, ulid } from './ulid.js';
 
-// Cloudflare limits: 2 MB for one SQLite row, and 32 MiB for one RPC call.
-// The limits here leave room for the other columns and fields.
+// Cloudflare allows 2 MB for one SQLite row. Local workerd does not apply this
+// limit, thus the library checks it. The rest of the row needs some room.
+// (The runtime itself stops an RPC call of more than 32 MiB, before the call.)
 const MAX_PAYLOAD_BYTES = 1_900_000;
-const MAX_BATCH_BYTES = 30 * 1024 * 1024;
 
 const encoder = new TextEncoder();
 
@@ -24,6 +24,7 @@ export class AggregateRoot {
     #version = 0;
     #storedVersion = 0;
     #newEvents = [];
+    #saving = false;
 
     /**
      * Loads all events of an aggregate, and calls applyEvents() for each event.
@@ -94,15 +95,29 @@ export class AggregateRoot {
      * Stores the new events, then calls each consumer for each new event.
      */
     async save() {
-        if (this.#newEvents.length === 0) {
+        if (this.#saving) {
+            throw new Error('durable-events: save() runs already for this aggregate. Wait for it first.');
+        }
+
+        this.#saving = true;
+
+        try {
+            return await this.#save();
+        } finally {
+            this.#saving = false;
+        }
+    }
+
+    async #save() {
+        // A copy: recordThat() can add events while the event store call runs.
+        const newEvents = this.#newEvents.slice();
+
+        if (newEvents.length === 0) {
             return this;
         }
 
-        let batchBytes = 0;
-
-        for (const { event, payload } of this.#newEvents) {
+        for (const { event, payload } of newEvents) {
             const bytes = encoder.encode(payload).length;
-            batchBytes += bytes;
 
             if (bytes > MAX_PAYLOAD_BYTES) {
                 throw new Error(`durable-events: the payload of ${event.meta.type} has ${bytes} bytes. The maximum is ${MAX_PAYLOAD_BYTES}.`);
@@ -114,15 +129,11 @@ export class AggregateRoot {
             }
         }
 
-        if (batchBytes > MAX_BATCH_BYTES) {
-            throw new Error(`durable-events: the new events have ${batchBytes} bytes. The maximum for one save() is ${MAX_BATCH_BYTES}.`);
-        }
-
         const result = await eventStore(this.constructor, this.#ulid).append(
             this.constructor.name,
             this.#ulid,
             this.#storedVersion,
-            this.#newEvents.map(({ event, payload }) => ({
+            newEvents.map(({ event, payload }) => ({
                 eventUlid: event.meta.eventUlid,
                 version: event.meta.version,
                 type: event.meta.type,
@@ -138,11 +149,10 @@ export class AggregateRoot {
             );
         }
 
-        const storedEvents = this.#newEvents.map(({ event }) => event);
-        this.#newEvents = [];
-        this.#storedVersion = this.#version;
+        this.#newEvents = this.#newEvents.slice(newEvents.length);
+        this.#storedVersion = newEvents.at(-1).event.meta.version;
 
-        for (const event of storedEvents) {
+        for (const { event } of newEvents) {
             for (const consumer of config.consumers) {
                 try {
                     await consumer.handle(event);

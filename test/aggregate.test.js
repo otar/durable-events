@@ -58,6 +58,35 @@ describe('AggregateRoot', () => {
         expect((await UserAggregateRoot.load(userUlid)).version).toBe(2);
     });
 
+    it('keeps an event that recordThat() adds while save() runs', async () => {
+        const userUlid = ulid();
+        const user = await UserAggregateRoot.load(userUlid);
+
+        const saving = user.create('otar@example.com', 'hash').save();
+
+        // Wait until save() calls the event store. The call needs I/O, thus it is still open.
+        for (let i = 0; i < 20; i++) {
+            await null;
+        }
+
+        user.markActive();
+        await saving;
+        await user.save();
+
+        const loaded = await UserAggregateRoot.load(userUlid);
+        expect(loaded.version).toBe(2);
+        expect(loaded.active).toBe(true);
+    });
+
+    it('allows one save() at a time for one aggregate', async () => {
+        const user = await UserAggregateRoot.load(ulid());
+        const saving = user.create('otar@example.com', 'hash').save();
+
+        await expect(user.save()).rejects.toThrow('save() runs already');
+        await saving;
+        expect((await UserAggregateRoot.load(user.ulid)).version).toBe(1);
+    });
+
     it('throws a ConsumerError, and keeps the stored events', async () => {
         const userUlid = ulid();
         const user = await UserAggregateRoot.load(userUlid);
@@ -77,6 +106,8 @@ describe('AggregateRoot', () => {
     it('rejects events that are not valid', async () => {
         const user = await UserAggregateRoot.load(ulid());
         expect(() => user.recordThat(new UserCreated(new Date(), 'hash'))).toThrow('UserCreated.email is not a JSON value');
+        expect(() => user.recordThat(new UserCreated('otar@example.com'))).toThrow('UserCreated.passwordHash is not a JSON value');
+        expect(() => user.recordThat(new UserCreated([, 'a'], 'hash'))).toThrow('UserCreated.email[0] is not a JSON value');
 
         class UserDeleted {}
         expect(() => user.recordThat(new UserDeleted())).toThrow('UserDeleted is not an event class');
@@ -89,12 +120,13 @@ describe('AggregateRoot', () => {
 
     it('freezes events, and keeps the metadata out of the payload', async () => {
         const notes = await NoteAggregateRoot.load(ulid());
-        await notes.add('Buy milk', ['home']).save();
+        await notes.add('Buy milk', Object.freeze([{ name: 'home' }])).save();
 
         const [event] = received;
         expect(Object.isFrozen(event)).toBe(true);
         expect(Object.isFrozen(event.tags)).toBe(true);
-        expect(JSON.parse(JSON.stringify(event))).toEqual({ text: 'Buy milk', tags: ['home'] });
+        expect(Object.isFrozen(event.tags[0])).toBe(true);
+        expect(JSON.parse(JSON.stringify(event))).toEqual({ text: 'Buy milk', tags: [{ name: 'home' }] });
         expect(event.meta).toMatchObject({
             type: 'NoteAdded',
             aggregateType: 'NoteAggregateRoot',
@@ -140,6 +172,19 @@ describe('EventStore', () => {
         expect(await env.EVENT_STORE.getByName(noteUlid).load(noteUlid)).toHaveLength(2);
         expect(await env.EVENT_STORE.getByName('global').load(noteUlid)).toEqual([]);
         expect((await NoteAggregateRoot.load(noteUlid)).notes).toEqual(['One', 'Two']);
+    });
+
+    it('accepts a retry of an append() after a lost response', async () => {
+        const store = env.EVENT_STORE.getByName('global');
+        const aggregateUlid = ulid();
+        const event = { eventUlid: ulid(), version: 1, type: 'UserCreated', payload: '{}', createdAt: new Date().toISOString() };
+
+        expect(await store.append('UserAggregateRoot', aggregateUlid, 0, [event])).toEqual({ stored: true, lastVersion: 1 });
+        expect(await store.append('UserAggregateRoot', aggregateUlid, 0, [event])).toEqual({ stored: true, lastVersion: 1 });
+        expect(await store.load(aggregateUlid)).toHaveLength(1);
+
+        const otherEvent = { ...event, eventUlid: ulid() };
+        expect(await store.append('UserAggregateRoot', aggregateUlid, 0, [otherEvent])).toEqual({ stored: false, lastVersion: 1 });
     });
 
     it('stores nothing for a load() of an unknown aggregate', async () => {

@@ -322,7 +322,7 @@ The method gets one event. Thus `applyEvent` (singular) is a more exact name. Th
 
 `load()` accepts only a valid ULID: 26 characters, capital Crockford base32 letters and digits, and a first character from 0 to 7. The library does not change the case. If the value is not valid, `load()` throws an error.
 
-For a new ULID, `load()` still calls the event store one time, and it reads 0 rows. This keeps one syntax for new and existing aggregates, as in your initial syntax. With `'per-aggregate'`, this call also makes the Durable Object instance and its empty table. They stay stored, also if `save()` does not run.
+For a new ULID, `load()` still calls the event store one time, and it reads 0 rows. This keeps one syntax for new and existing aggregates, as in your initial syntax. This call stores nothing. Only the first `save()` makes the table.
 
 ### 5.2 Rules for an aggregate
 
@@ -338,7 +338,7 @@ An alternative to the class name is the class itself: `switch (event.constructor
 ### 5.3 What `save()` does
 
 1. If there are no new events, `save()` returns immediately.
-2. `save()` checks the size of each event and of the batch (section 8.7). In form 2, it also loads the class of each new event through the `events` function and checks the class name (section 7.3). If a check fails, `save()` throws an error and stores nothing.
+2. `save()` checks the size of each event (section 8.7). In form 2, it also loads the class of each new event through the `events` function and checks the class name (section 7.3). If a check fails, `save()` throws an error and stores nothing.
 3. It sends all new events and the expected version to the event store, in one call.
 4. The event store starts one SQLite transaction. It makes sure that the last stored version is equal to the expected version. Then it inserts the events.
 5. If the versions are not equal, the event store inserts nothing. `save()` then throws a `ConcurrencyError`, and the new events stay in the aggregate.
@@ -641,9 +641,7 @@ With `'global'`:
 With `'per-aggregate'`:
 
 1. The Worker calls `EVENT_STORE.getByName(userUlid)`. Each aggregate has its own instance.
-2. The first `load()` of a ULID makes the instance and its empty table. The table has the events of this aggregate only.
-
-CAUTION: With the `EventStore` class of section 8.4, the instance and its table stay stored, also if `save()` does not run. Cloudflare bills this storage until the data is removed. Thus do not call `load()` with a ULID from a request before you know that the aggregate exists. Section 13 lists a change that removes this problem.
+2. The first `save()` of a ULID makes the table in the instance. The table has the events of this aggregate only. A `load()` of an unknown ULID stores nothing.
 
 #### Comparison
 
@@ -654,7 +652,7 @@ CAUTION: With the `EventStore` class of section 8.4, the instance and its table 
 | Throughput | Approximately 100 to 250 commands each second, for all `'global'` aggregates together (a low estimate, see below) | The same limit for each aggregate. The total grows with the number of aggregates. |
 | Storage limit | 10 GB for all events together on Workers Paid (1 GB on Workers Free). If the instance is full, writes fail with `SQLITE_FULL`, and reads continue ([Limits](https://developers.cloudflare.com/durable-objects/platform/limits/)). | 10 GB for each aggregate on Workers Paid. The limit of 32 MiB for `load()` comes first (section 8.7). |
 | Storage cost | One database | More than 12 KB for each aggregate. An empty SQLite database uses approximately 12 KB, and the table and its index use some KB more. One million aggregates use more than 12 GB. At $0.20 for each GB-month, 12 GB costs $2.40 each month. The tests did not measure this number. |
-| First request for an aggregate | No extra cost. Only the first request of the `'global'` instance takes more time. | 1 row read and 3 rows written for the `CREATE TABLE` (measured in local workerd). The first call for a new name also takes up to a few hundred milliseconds more, because Cloudflare makes sure that no other location made the instance ([namespace API](https://developers.cloudflare.com/durable-objects/api/namespace/)). |
+| First request for an aggregate | No extra cost. Only the first request of the `'global'` instance takes more time. | 1 row read and 3 rows written for the `CREATE TABLE` in the first `save()` (measured in local workerd). The first call for a new name also takes up to a few hundred milliseconds more, because Cloudflare makes sure that no other location made the instance ([namespace API](https://developers.cloudflare.com/durable-objects/api/namespace/)). |
 | Idle time | With steady traffic, the instance stays in memory. | Most instances are idle. After 10 seconds without a request, an instance hibernates, and the runtime removes it from memory. The next request runs the constructor again. Thus that request takes more time ([Lifecycle](https://developers.cloudflare.com/durable-objects/concepts/durable-object-lifecycle/)). |
 | Requests and duration | The number of requests is the same in both modes: two for each command. An idle `EventStore` instance has no duration charges, because it uses no timers, no `waitUntil()`, and no WebSockets ([Pricing](https://developers.cloudflare.com/durable-objects/platform/pricing/)). Requests that run at the same time in one instance share its duration. Thus `'global'` can have a little less duration. | |
 | Order of events | One order for all `'global'` aggregates of one binding (`sequence`) | Order in one aggregate only |
@@ -718,56 +716,17 @@ CREATE TABLE IF NOT EXISTS events (
 
 ### 8.4 Durable Object class
 
-The library exports this class. Your Worker entry exports it again (section 3).
+The library exports this class (`src/event-store.js`). Your Worker entry exports it again (section 3). It has two RPC methods:
 
-```js
-import { DurableObject } from 'cloudflare:workers';
+- `load(aggregateUlid)` returns the rows of one aggregate in version order. If the table does not exist, it returns no rows and stores nothing.
+- `append(aggregateType, aggregateUlid, expectedVersion, events)` makes the table on the first call. Then, in one `transactionSync()`, it compares the last stored version with `expectedVersion` and inserts the events. It returns `{ stored, lastVersion }`.
 
-export class EventStore extends DurableObject {
-    constructor(ctx, env) {
-        super(ctx, env);
-        ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS events (...)`); // schema of section 8.3
-    }
-
-    load(aggregateUlid) {
-        return this.ctx.storage.sql
-            .exec(
-                'SELECT event_ulid, aggregate_type, version, type, payload, created_at FROM events WHERE aggregate_ulid = ? ORDER BY version',
-                aggregateUlid,
-            )
-            .toArray();
-    }
-
-    append(aggregateType, aggregateUlid, expectedVersion, events) {
-        const sql = this.ctx.storage.sql;
-
-        return this.ctx.storage.transactionSync(() => {
-            const { last } = sql
-                .exec('SELECT COALESCE(MAX(version), 0) AS last FROM events WHERE aggregate_ulid = ?', aggregateUlid)
-                .one();
-
-            // A version conflict is a normal result, not an error.
-            if (last !== expectedVersion) {
-                return { stored: false, lastVersion: last };
-            }
-
-            for (const event of events) {
-                sql.exec(
-                    'INSERT INTO events (event_ulid, aggregate_type, aggregate_ulid, version, type, payload, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
-                    event.eventUlid, aggregateType, aggregateUlid, event.version, event.type, event.payload, event.createdAt,
-                );
-            }
-
-            return { stored: true, lastVersion: last + events.length };
-        });
-    }
-}
-```
+A retry after a lost response is safe. If the first event of the batch is stored already at the expected position, `append()` returns `{ stored: true }` and inserts nothing.
 
 Tested results (wrangler 4.156.1, local workerd, compatibility dates 2026-04-01, 2026-10-01 and 2026-11-01):
 
-- This class, with the full schema, ran in the prototype of section 14.
-- The sync `CREATE TABLE IF NOT EXISTS` in the constructor works. The rows stay after a restart.
+- This class, with the full schema, ran in the prototype of section 14 and in the test suite of the library.
+- The sync `CREATE TABLE IF NOT EXISTS` works. The rows stay after a restart.
 - `load()` returns a plain array of rows in version order.
 - If an `INSERT` fails, `transactionSync()` removes all rows of that call. A failed call does not use a `sequence` value.
 - `load()` and `append()` are sync methods. The Worker still gets a value that it can `await`.
@@ -790,8 +749,8 @@ Tested in local workerd, with the billing rules of the [Durable Objects pricing 
 | Operation | Rows read | Rows written |
 |---|---|---|
 | `load()` of an aggregate with N events | N or N + 1 | 0 |
-| `load()` of a new aggregate, in an instance that exists | 0 | 0 |
-| The first call to a new instance (the `CREATE TABLE` in the constructor). With `'per-aggregate'`, this is the first `load()` of each aggregate. | 1 | 3 |
+| `load()` of a new aggregate | 0, and one check for the table until the instance knows that the table exists | 0 |
+| The first `append()` to a new instance (the `CREATE TABLE`). With `'per-aggregate'`, this is the first `save()` of each aggregate. | 1 | 3 |
 | `append()`, the version check, one time for each call | 1 (0 for a new aggregate) | 0 |
 | `append()`, for each event | 0 | 2 (the row and the `UNIQUE` index) |
 
@@ -810,9 +769,10 @@ Tested results:
 - A batch of more than 32 MiB fails in the Worker before the call. Nothing is stored.
 - The 32 MiB limit also applies to the result of `load()`. If all stored events of one aggregate are more than 32 MiB together, `load()` fails for each later call. Then you cannot load or change that aggregate.
 
-Thus the library checks the sizes itself, in UTF-8 bytes:
+Thus:
 
-- `save()` checks each payload (1,900,000 bytes or less) and the batch (30 MiB or less) before the call. These numbers leave room for the other columns and fields. If a check fails, `save()` throws an error and stores nothing. The behavior is then the same in local tests and on Cloudflare.
+- `save()` checks each payload before the call: 1,900,000 UTF-8 bytes or less. This leaves room for the other columns. If the check fails, `save()` throws an error and stores nothing. The behavior is then the same in local tests and on Cloudflare.
+- The runtime stops a batch of more than 32 MiB before the call, with a clear error. Thus the library does not check the batch.
 - `save()` sends all new events in one call, because one call is one transaction with one version check. It does not split a batch.
 - The total size of one aggregate is a design limit (section 10, item 8).
 

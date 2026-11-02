@@ -16,6 +16,10 @@ describe('configure()', () => {
     it('rejects a consumer that does not extend EventConsumer', () => {
         class Mailer {}
         expect(() => configure({ events: {}, consumers: [Mailer] })).toThrow('Mailer must be a class that extends EventConsumer');
+
+        // A Vite glob without import: 'default' gives modules, not classes.
+        const modules = { './consumers/Mailer.js': { default: Mailer } };
+        expect(() => configure({ events: {}, consumers: modules })).toThrow("each consumer must be a class that extends EventConsumer. For a Vite glob, use import.meta.glob('./folder/*.js', { eager: true, import: 'default' })");
     });
 
     it('loads the event classes with a function', async () => {

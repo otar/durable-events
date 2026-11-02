@@ -54,7 +54,11 @@ function checkJson(value, path) {
     }
 
     if (Array.isArray(value)) {
-        value.forEach((item, index) => checkJson(item, `${path}[${index}]`));
+        // entries() also gives the holes of a sparse array, as undefined.
+        for (const [index, item] of value.entries()) {
+            checkJson(item, `${path}[${index}]`);
+        }
+
         return;
     }
 
@@ -71,9 +75,8 @@ function checkJson(value, path) {
 }
 
 function deepFreeze(value) {
-    if (value !== null && typeof value === 'object' && !Object.isFrozen(value)) {
-        Object.freeze(value);
-        Object.values(value).forEach(deepFreeze);
+    if (value !== null && typeof value === 'object') {
+        Object.values(Object.freeze(value)).forEach(deepFreeze);
     }
 
     return value;

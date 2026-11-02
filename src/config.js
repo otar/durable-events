@@ -10,6 +10,8 @@ export const config = {
 
 const loadedEvents = new Map();
 
+const GLOB_HINT = " For a Vite glob, use import.meta.glob('./folder/*.js', { eager: true, import: 'default' }).";
+
 /**
  * Gives the event classes and the consumers to the library.
  */
@@ -32,7 +34,7 @@ export function configure({ events, consumers = [], binding = 'EVENT_STORE' } = 
         ? null
         : new Map(Object.entries(events).map(([path, eventClass]) => {
             const name = path.split('/').pop().replace(/\.[^.]+$/, '');
-            checkEventClass(eventClass, name, path);
+            checkEventClass(eventClass, name, path, GLOB_HINT);
             return [name, eventClass];
         }));
 
@@ -42,7 +44,7 @@ export function configure({ events, consumers = [], binding = 'EVENT_STORE' } = 
 
     for (const Consumer of consumerClasses) {
         if (!(Consumer?.prototype instanceof EventConsumer)) {
-            throw new Error(`durable-events: ${Consumer?.name ?? Consumer} must be a class that extends EventConsumer.`);
+            throw new Error(`durable-events: ${Consumer?.name ?? 'each consumer'} must be a class that extends EventConsumer.${GLOB_HINT}`);
         }
     }
 
@@ -124,8 +126,8 @@ export function eventStore(aggregateClass, aggregateUlid) {
     }
 }
 
-function checkEventClass(eventClass, name, file) {
+function checkEventClass(eventClass, name, file, hint = '') {
     if (typeof eventClass !== 'function' || eventClass.name !== name) {
-        throw new Error(`durable-events: the file of ${file} must have one class, named ${name}, as its default export.`);
+        throw new Error(`durable-events: the file of ${file} must have one class, named ${name}, as its default export.${hint}`);
     }
 }

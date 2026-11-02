@@ -47,8 +47,17 @@ export class EventStore extends DurableObject {
                 .exec('SELECT COALESCE(MAX(version), 0) AS last FROM events WHERE aggregate_ulid = ?', aggregateUlid)
                 .one();
 
-            // A version conflict is a normal result, not an error.
             if (last !== expectedVersion) {
+                // A retry after a lost response: the events are stored already.
+                const stored = sql
+                    .exec('SELECT event_ulid FROM events WHERE aggregate_ulid = ? AND version = ?', aggregateUlid, expectedVersion + 1)
+                    .toArray()[0];
+
+                if (stored?.event_ulid === events[0].eventUlid) {
+                    return { stored: true, lastVersion: expectedVersion + events.length };
+                }
+
+                // A version conflict is a normal result, not an error.
                 return { stored: false, lastVersion: last };
             }
 
