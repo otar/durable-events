@@ -66,6 +66,25 @@ export async function deliver({ locator, aggregateType, aggregateUlid, token, de
 }
 
 /**
+ * Gives events to the consumers without a lease, as version 0.2 did. During a deployment, a Worker of this
+ * version can call an event store of version 0.2, which has no lease. Returns the number of delivered events.
+ */
+export async function deliverWithoutLease(events) {
+    const failures = [];
+    const stop = await runConsumers(config.consumers, events, failures);
+
+    if (stop) {
+        throw new ConsumerError({ ...stop, failures, undelivered: events.map(metaOf) });
+    }
+
+    if (failures.length > 0) {
+        throw new ConsumerError({ ...failures[0], failures });
+    }
+
+    return events.length;
+}
+
+/**
  * Delivers the events of one aggregate that not all consumers got. Returns the number of delivered events.
  * Returns 0 if there is nothing to deliver, or if another call delivers the events now.
  */

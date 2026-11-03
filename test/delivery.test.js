@@ -139,6 +139,30 @@ describe('Delivery order', () => {
     });
 });
 
+describe('Deployment', () => {
+    it('delivers the events without a lease when the event store still runs the code of version 0.2', async () => {
+        // An event store of version 0.2 ignores the token, and its result has no delivery field.
+        env.FLAKY_STORE = {
+            getByName(name) {
+                const stub = env.EVENT_STORE.getByName(name);
+
+                return {
+                    load: (...args) => stub.load(...args),
+                    async append(aggregateType, aggregateUlid, expectedVersion, events) {
+                        const { stored, lastVersion } = await stub.append(aggregateType, aggregateUlid, expectedVersion, events);
+                        return { stored, lastVersion };
+                    },
+                };
+            },
+        };
+
+        const user = FlakyUserAggregateRoot.start();
+        await user.create('otar@example.com', 'hash').markActive().save();
+        expect(seen).toEqual(['Projection UserCreated@1', 'Projection UserMarkedActive@2']);
+        expect((await deliveryRows('global')).filter((row) => row.aggregate_ulid === user.ulid)).toEqual([]);
+    });
+});
+
 describe('Recovery', () => {
     it('delivers the events of a stopped delivery after its lease expires', async () => {
         const userUlid = ulid();

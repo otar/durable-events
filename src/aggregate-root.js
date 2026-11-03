@@ -1,6 +1,6 @@
 import { waitUntil } from 'cloudflare:workers';
 import { checkFormerNames, config, defaultStoreName, eventClass, eventName } from './config.js';
-import { deliver, redeliverAggregate } from './delivery.js';
+import { deliver, deliverWithoutLease, redeliverAggregate } from './delivery.js';
 import { ConcurrencyError, ConsumerError, DurableEventsError } from './errors.js';
 import { checkPayloadSize, makeEvent, payloadOf, rebuild, schemaVersion } from './events.js';
 import { callStore } from './store.js';
@@ -296,6 +296,9 @@ export class AggregateRoot {
         const locator = this.#locator();
         const expectedVersion = this.#storedVersion;
 
+        // Without consumers there is nothing to deliver, thus no lease and no delivery call.
+        const leased = config.consumers.length > 0;
+
         const result = await callStore(
             locator,
             'append',
@@ -310,8 +313,7 @@ export class AggregateRoot {
                 payload: json,
                 createdAt: event.meta.createdAt,
             })),
-            // Without consumers there is nothing to deliver, thus no lease and no delivery call.
-            config.consumers.length > 0 ? { token: this.#token } : undefined,
+            leased ? { token: this.#token } : undefined,
         );
 
         if (result.forgotten) {
@@ -339,7 +341,8 @@ export class AggregateRoot {
         this.#newEvents = this.#newEvents.slice(newEvents.length);
         this.#storedVersion = newEvents.at(-1).event.meta.version;
 
-        // No delivery: another call delivers the events of this aggregate now. It also delivers these events.
+        const events = newEvents.map(({ event }) => event);
+
         if (result.delivery) {
             await deliver({
                 locator,
@@ -347,10 +350,15 @@ export class AggregateRoot {
                 aggregateUlid: this.#ulid,
                 token: this.#token,
                 delivered: result.delivery.delivered,
-                events: newEvents.map(({ event }) => event),
+                events,
             });
+        } else if (leased && !('delivery' in result)) {
+            // An event store of version 0.2 sends no delivery field, because it has no lease.
+            // This occurs during a deployment, when the Durable Object still runs the old code.
+            await deliverWithoutLease(events);
         }
 
+        // delivery: null. Another call holds the lease of this aggregate. It also delivers these events.
         return this;
     }
 
