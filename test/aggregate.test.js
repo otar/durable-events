@@ -6,6 +6,39 @@ import NoteAggregateRoot from './fixtures/aggregates/NoteAggregateRoot.js';
 import UserAggregateRoot from './fixtures/aggregates/UserAggregateRoot.js';
 import { received } from './fixtures/consumers/RecordingConsumer.js';
 import UserCreated from './fixtures/events/UserCreated.js';
+import UserMarkedActive from './fixtures/events/UserMarkedActive.js';
+
+// A binding whose append() fails one time with the given error: after the store call, or before it.
+function flakyBinding(error, { afterStore }) {
+    const calls = { append: 0 };
+
+    const binding = {
+        getByName(name) {
+            const stub = env.EVENT_STORE.getByName(name);
+
+            return {
+                load: (...args) => stub.load(...args),
+                async append(...args) {
+                    calls.append++;
+
+                    if (calls.append === 1 && !afterStore) {
+                        throw error;
+                    }
+
+                    const result = await stub.append(...args);
+
+                    if (calls.append === 1) {
+                        throw error;
+                    }
+
+                    return result;
+                },
+            };
+        },
+    };
+
+    return { binding, calls };
+}
 
 beforeEach(() => {
     configure({
@@ -140,6 +173,76 @@ describe('AggregateRoot', () => {
         expect(() => new UserAggregateRoot().create('otar@example.com', 'hash')).toThrow('make an aggregate with load()');
     });
 
+    it('gives each event its own copies, and freezes only them', async () => {
+        const tags = [{ name: 'home' }];
+        const notes = await NoteAggregateRoot.load(ulid());
+        await notes.add('Buy milk', tags).save();
+
+        const [event] = received;
+        expect(Object.isFrozen(event.tags[0])).toBe(true);
+        expect(Object.isFrozen(tags)).toBe(false);
+        expect(Object.isFrozen(tags[0])).toBe(false);
+
+        tags.push({ name: 'work' });
+        expect(event.tags).toEqual([{ name: 'home' }]);
+    });
+
+    it('rejects an event that is frozen already', async () => {
+        const user = await UserAggregateRoot.load(ulid());
+        const event = Object.freeze(new UserCreated('otar@example.com', 'hash'));
+
+        expect(() => user.recordThat(event)).toThrow('UserCreated is not extensible. Do not freeze or seal events');
+        expect(user.version).toBe(0);
+    });
+
+    it('rejects recordThat() in applyEvents()', async () => {
+        class EagerAggregateRoot extends AggregateRoot {
+            applyEvents(event) {
+                if (event instanceof UserCreated) {
+                    this.recordThat(new UserMarkedActive());
+                }
+            }
+        }
+
+        const aggregate = await EagerAggregateRoot.load(ulid());
+        expect(() => aggregate.recordThat(new UserCreated('otar@example.com', 'hash'))).toThrow('call recordThat() in a command, not in applyEvents()');
+        expect(aggregate.version).toBe(0);
+    });
+
+    it('stores the events one time after a reset of the Durable Object', async () => {
+        const reset = Object.assign(new Error('Durable Object reset because its code was updated.'), { durableObjectReset: true });
+        const { binding, calls } = flakyBinding(reset, { afterStore: true });
+        env.FLAKY_STORE = binding;
+
+        class ResetUserAggregateRoot extends UserAggregateRoot {
+            static binding = 'FLAKY_STORE';
+        }
+
+        const user = await ResetUserAggregateRoot.load(ulid());
+        await user.create('otar@example.com', 'hash').markActive().save();
+
+        expect(calls.append).toBe(2);
+        expect((await env.EVENT_STORE.getByName('global').load(user.ulid)).rows).toHaveLength(2);
+        expect(received).toHaveLength(2);
+        delete env.FLAKY_STORE;
+    });
+
+    it('does not retry other errors', async () => {
+        const { binding, calls } = flakyBinding(new Error('Something else failed.'), { afterStore: false });
+        env.FLAKY_STORE = binding;
+
+        class FailingUserAggregateRoot extends UserAggregateRoot {
+            static binding = 'FLAKY_STORE';
+        }
+
+        const user = await FailingUserAggregateRoot.load(ulid());
+        await expect(user.create('otar@example.com', 'hash').save()).rejects.toThrow('Something else failed.');
+
+        expect(calls.append).toBe(1);
+        expect((await env.EVENT_STORE.getByName('global').load(user.ulid)).rows).toEqual([]);
+        delete env.FLAKY_STORE;
+    });
+
     it('rejects an async applyEvents()', async () => {
         class AsyncAggregateRoot extends AggregateRoot {
             async applyEvents() {}
@@ -223,6 +326,17 @@ describe('EventStore', () => {
 
         const otherEvent = { ...event, eventUlid: ulid() };
         expect(await store.append('UserAggregateRoot', aggregateUlid, 0, [otherEvent])).toEqual({ stored: false, lastVersion: 1 });
+    });
+
+    it('rejects a retry of append() with more events than the stored batch', async () => {
+        const store = env.EVENT_STORE.getByName('global');
+        const aggregateUlid = ulid();
+        const first = { eventUlid: ulid(), version: 1, type: 'UserCreated', schemaVersion: 1, payload: '{}', createdAt: new Date().toISOString() };
+        const second = { ...first, eventUlid: ulid(), version: 2, type: 'UserMarkedActive' };
+
+        await store.append('UserAggregateRoot', aggregateUlid, 0, [first]);
+        expect(await store.append('UserAggregateRoot', aggregateUlid, 0, [first, second])).toEqual({ stored: false, lastVersion: 1 });
+        expect((await store.load(aggregateUlid)).rows).toHaveLength(1);
     });
 
     it('stores nothing for a load() of an unknown aggregate', async () => {

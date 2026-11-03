@@ -1,6 +1,6 @@
 # durable-events: syntax plan
 
-Status: approved. Version 0.1.0 of the library in `src/` implements this plan. Section 12 shows the decisions, and section 13 shows what is implemented.
+Status: approved. Version 0.2.0 of the library in `src/` implements this plan. Section 12 shows the decisions, and section 13 shows what is implemented.
 
 This library follows [spatie/laravel-event-sourcing v7](https://spatie.be/docs/laravel-event-sourcing/v7/introduction), but it has fewer features.
 
@@ -273,7 +273,7 @@ In `recordThat()` and in `load()`, the library adds a read-only `meta` property 
 | Property | Example | Description |
 |---|---|---|
 | `meta.eventUlid` | `'01JBX…'` | ULID of the event |
-| `meta.type` | `'UserCreated'` | Stored event name |
+| `meta.type` | `'UserCreated'` | Current class name of the event. For a stored event with a former class name, it is the new name. |
 | `meta.aggregateType` | `'UserAggregateRoot'` | Class name of the aggregate |
 | `meta.aggregateUlid` | `'01JBW…'` | ULID of the aggregate |
 | `meta.version` | `2` | Position of the event among the events of its aggregate. The first event has version 1. |
@@ -757,16 +757,16 @@ CREATE TABLE IF NOT EXISTS events (
 
 The library exports this class (`src/event-store.js`). Your Worker entry exports it again (section 3). It has two RPC methods:
 
-- `load(aggregateUlid)` returns the rows of one aggregate in version order. If the table does not exist, it returns no rows and stores nothing.
+- `load(aggregateUlid, afterVersion = 0)` returns `{ rows, complete }`: one page of the rows after `afterVersion`, in version order, of 16 MiB or less. If `complete` is `false`, the caller asks for the next page. If the table does not exist, it returns no rows and stores nothing.
 - `append(aggregateType, aggregateUlid, expectedVersion, events)` makes the table on the first call. Then, in one `transactionSync()`, it compares the last stored version with `expectedVersion` and inserts the events. It returns `{ stored, lastVersion }`.
 
-A retry after a lost response is safe. If the first event of the batch is stored already at the expected position, `append()` returns `{ stored: true }` and inserts nothing.
+A retry after a lost response is safe. If the last event of the batch is stored already at its position, `append()` returns `{ stored: true }` and inserts nothing. A batch always starts after the expected version, thus all of its events are stored. If the batch has more events than the stored one, `append()` returns `{ stored: false }`.
 
 Tested results (wrangler 4.156.1, local workerd, compatibility dates 2026-04-01, 2026-10-01 and 2026-11-01):
 
 - This class, with the full schema, ran in the prototype of section 14 and in the test suite of the library.
 - The sync `CREATE TABLE IF NOT EXISTS` works. The rows stay after a restart.
-- `load()` returns a plain array of rows in version order.
+- `load()` returns the rows in version order (in the first version, as one array; now in pages).
 - If an `INSERT` fails, `transactionSync()` removes all rows of that call. A failed call does not use a `sequence` value.
 - `load()` and `append()` are sync methods. The Worker still gets a value that it can `await`.
 
@@ -829,6 +829,7 @@ Durable Object SQLite does not allow `PRAGMA user_version`. The test gave `not a
 | `EventStore` | class | The Durable Object. Export it from your Worker entry. |
 | `configure(options)` | function | Gives the events and the consumers to the library |
 | `ulid()` | function | Makes a new ULID |
+| `isUlid(value)` | function | Returns `true` for a valid ULID in the canonical form |
 | `ConcurrencyError` | class | Error from `save()`: another request stored events first. Nothing is stored. |
 | `ConsumerError` | class | Error from `save()`: a consumer failed. The events are stored. |
 
@@ -878,7 +879,7 @@ The library gets the binding through `import { env } from 'cloudflare:workers'`.
 | 5 | Labels in a `switch` (section 6.4) | Decided | The class (form B) |
 | 6 | Event store mode (section 8.2) | Decided | `'global'` is the default. `'per-aggregate'` is the other value. |
 
-## 13. Implementation status (version 0.1.0)
+## 13. Implementation status (version 0.2.0)
 
 Implemented:
 
@@ -890,6 +891,11 @@ Implemented:
 - Paging in `load()`, for an aggregate with more than 32 MiB of events (section 8.7).
 - `store(name)`, for an event store instance with a name from your code (section 8.1).
 - Upcasters (`static upcasters`) and former class names (`static formerNames`) (section 4.5 and 4.4). A table from version 0.1 gets the `schema_version` column on its first use.
+- `recordThat()` gives the event its own copies of the payload values before it freezes the event. Thus the objects of your code stay unchanged.
+- `recordThat()` in `applyEvents()` throws a clear error.
+- `save()` registers its work with `waitUntil()`. If the client disconnects, the consumers get up to 30 seconds more.
+- `save()` calls `append()` one more time after a Durable Object reset (`error.retryable` or `error.durableObjectReset`, but not `error.overloaded`).
+- A failed upcaster gives an error with the class name and the event ULID.
 
 Not implemented:
 

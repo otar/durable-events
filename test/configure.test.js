@@ -19,7 +19,8 @@ describe('configure()', () => {
 
         // A Vite glob without import: 'default' gives modules, not classes.
         const modules = { './consumers/Mailer.js': { default: Mailer } };
-        expect(() => configure({ events: {}, consumers: modules })).toThrow("each consumer must be a class that extends EventConsumer. For a Vite glob, use import.meta.glob('./folder/*.js', { eager: true, import: 'default' })");
+        expect(() => configure({ events: {}, consumers: modules })).toThrow("the consumer ./consumers/Mailer.js must be a class that extends EventConsumer. For a Vite glob, use import.meta.glob('./folder/*.js', { eager: true, import: 'default' })");
+        expect(() => configure({ events: {}, consumers: [undefined] })).toThrow('the consumer 0 must be a class that extends EventConsumer');
     });
 
     it('rejects upcasters that are not an array of functions', () => {

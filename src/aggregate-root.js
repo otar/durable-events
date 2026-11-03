@@ -1,3 +1,4 @@
+import { waitUntil } from 'cloudflare:workers';
 import { checkFormerNames, config, defaultStoreName, eventClass, eventName, eventStore } from './config.js';
 import { ConcurrencyError, ConsumerError } from './errors.js';
 import { payloadOf, rebuild, schemaVersion, seal } from './events.js';
@@ -32,6 +33,7 @@ export class AggregateRoot {
     #storedVersion = 0;
     #newEvents = [];
     #saving = false;
+    #applying = false;
 
     /**
      * Loads all events of an aggregate from its default event store, and calls applyEvents() for each event.
@@ -107,8 +109,16 @@ export class AggregateRoot {
             throw new Error('durable-events: make an aggregate with load(), not with new.');
         }
 
+        if (this.#applying) {
+            throw new Error('durable-events: call recordThat() in a command, not in applyEvents().');
+        }
+
         const type = eventName(event);
         const payload = JSON.stringify(payloadOf(event));
+
+        // The event gets its own copies of the payload values. The library freezes them,
+        // and your code can still change its own objects, for example the state of the aggregate.
+        Object.defineProperties(event, Object.getOwnPropertyDescriptors(JSON.parse(payload)));
 
         seal(event, {
             eventUlid: ulid(),
@@ -136,7 +146,13 @@ export class AggregateRoot {
         this.#saving = true;
 
         try {
-            return await this.#save();
+            const saving = this.#save();
+
+            // If the client disconnects, the runtime can cancel the request after the events are stored.
+            // waitUntil() gives the consumers up to 30 seconds more.
+            waitUntil(saving.catch(() => {}));
+
+            return await saving;
         } finally {
             this.#saving = false;
         }
@@ -163,7 +179,7 @@ export class AggregateRoot {
             }
         }
 
-        const result = await eventStore(this.constructor, this.#storeName).append(
+        const append = () => eventStore(this.constructor, this.#storeName).append(
             this.constructor.name,
             this.#ulid,
             this.#storedVersion,
@@ -176,6 +192,20 @@ export class AggregateRoot {
                 createdAt: event.meta.createdAt,
             })),
         );
+
+        let result;
+
+        try {
+            result = await append();
+        } catch (error) {
+            // For example "Durable Object reset because its code was updated." The events can be stored
+            // already, but append() with the same events is safe to call again.
+            if (!(error.retryable || error.durableObjectReset) || error.overloaded) {
+                throw error;
+            }
+
+            result = await append();
+        }
 
         if (!result.stored) {
             throw new ConcurrencyError(
@@ -201,7 +231,14 @@ export class AggregateRoot {
     }
 
     #apply(event) {
-        const result = this.applyEvents(event);
+        let result;
+        this.#applying = true;
+
+        try {
+            result = this.applyEvents(event);
+        } finally {
+            this.#applying = false;
+        }
 
         if (typeof result?.then === 'function') {
             throw new Error(`durable-events: ${this.constructor.name}.applyEvents() must be sync.`);

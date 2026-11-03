@@ -10,6 +10,10 @@ export function payloadOf(event) {
         );
     }
 
+    if (!Object.isExtensible(event)) {
+        throw new Error(`durable-events: ${event.constructor.name} is not extensible. Do not freeze or seal events: the library freezes them.`);
+    }
+
     const payload = { ...event };
     checkJson(payload, event.constructor.name);
 
@@ -76,7 +80,12 @@ function upcast(eventClass, row, payload) {
     const steps = upcasters.slice(row.schema_version - 1);
 
     for (const upcaster of steps) {
-        payload = upcaster(payload);
+        try {
+            payload = upcaster(payload);
+        } catch (cause) {
+            throw new Error(`durable-events: an upcaster of ${eventClass.name} failed for event ${row.event_ulid}.`, { cause });
+        }
+
         const prototype = payload !== null && typeof payload === 'object' ? Object.getPrototypeOf(payload) : undefined;
 
         if (prototype !== Object.prototype && prototype !== null) {

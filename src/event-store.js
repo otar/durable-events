@@ -70,12 +70,14 @@ export class EventStore extends DurableObject {
                 .one();
 
             if (last !== expectedVersion) {
-                // A retry after a lost response: the events are stored already.
+                // A retry after a lost response: the events are stored already. The batch starts at
+                // expectedVersion + 1, thus if its last event is stored, all of its events are stored.
+                // A batch that has more events than the stored one gets { stored: false }.
                 const stored = sql
-                    .exec('SELECT event_ulid FROM events WHERE aggregate_ulid = ? AND version = ?', aggregateUlid, expectedVersion + 1)
+                    .exec('SELECT event_ulid FROM events WHERE aggregate_ulid = ? AND version = ?', aggregateUlid, expectedVersion + events.length)
                     .toArray()[0];
 
-                if (stored?.event_ulid === events[0].eventUlid) {
+                if (stored?.event_ulid === events.at(-1).eventUlid) {
                     return { stored: true, lastVersion: expectedVersion + events.length };
                 }
 

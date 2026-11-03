@@ -33,13 +33,15 @@ export function configure({ events, consumers = [], binding = 'EVENT_STORE' } = 
 
     const eventClasses = typeof events === 'function' ? null : eventMap(events);
 
-    const consumerClasses = Array.isArray(consumers)
-        ? consumers
-        : Object.keys(consumers).sort().map((path) => consumers[path]);
+    // The keys are the file paths of a Vite glob, or the positions in an array. The error names them.
+    const keys = Array.isArray(consumers) ? [...consumers.keys()] : Object.keys(consumers).sort();
+    const consumerClasses = keys.map((key) => consumers[key]);
 
-    for (const Consumer of consumerClasses) {
+    for (const [index, Consumer] of consumerClasses.entries()) {
         if (!(Consumer?.prototype instanceof EventConsumer)) {
-            throw new Error(`durable-events: ${Consumer?.name ?? 'each consumer'} must be a class that extends EventConsumer.${GLOB_HINT}`);
+            throw new Error(
+                `durable-events: ${Consumer?.name ?? `the consumer ${keys[index]}`} must be a class that extends EventConsumer.${GLOB_HINT}`,
+            );
         }
     }
 

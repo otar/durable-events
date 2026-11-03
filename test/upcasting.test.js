@@ -75,6 +75,25 @@ describe('Upcasters', () => {
         await expect(TaskListAggregateRoot.load(listUlid)).rejects.toThrow('Do not remove upcasters');
     });
 
+    it('name the event if an upcaster fails', async () => {
+        class BrokenEvent {
+            static upcasters = [() => {
+                throw new Error('The stored event has no email.');
+            }];
+        }
+
+        class BrokenAggregateRoot extends AggregateRoot {}
+
+        configure({ events: { './events/BrokenEvent.js': BrokenEvent } });
+        const aggregateUlid = ulid();
+        const stored = storedEvent(1, 'BrokenEvent', {}, 1);
+        await globalStore().append('BrokenAggregateRoot', aggregateUlid, 0, [stored]);
+
+        const error = await BrokenAggregateRoot.load(aggregateUlid).catch((caught) => caught);
+        expect(error.message).toBe(`durable-events: an upcaster of BrokenEvent failed for event ${stored.eventUlid}.`);
+        expect(error.cause.message).toBe('The stored event has no email.');
+    });
+
     it('must return a plain object', async () => {
         class BadEvent {
             static upcasters = [() => 'text'];
