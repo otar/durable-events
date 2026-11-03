@@ -1,44 +1,20 @@
 import { runInDurableObject } from 'cloudflare:test';
 import { env } from 'cloudflare:workers';
-import { beforeEach, describe, expect, it } from 'vitest';
-import { AggregateRoot, ConcurrencyError, ConsumerError, configure, ulid } from '../src/index.js';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { AggregateRoot, ConcurrencyError, ConsumerError, DurableEventsError, configure, ulid } from '../src/index.js';
 import NoteAggregateRoot from './fixtures/aggregates/NoteAggregateRoot.js';
 import UserAggregateRoot from './fixtures/aggregates/UserAggregateRoot.js';
 import { received } from './fixtures/consumers/RecordingConsumer.js';
 import UserCreated from './fixtures/events/UserCreated.js';
 import UserMarkedActive from './fixtures/events/UserMarkedActive.js';
+import { faultyBinding } from './helpers.js';
 
-// A binding whose append() fails with the given error for the first calls: after the store call, or before it.
-function flakyBinding(error, { afterStore, failures = 1 }) {
-    const calls = { append: 0 };
-
-    const binding = {
-        getByName(name) {
-            const stub = env.EVENT_STORE.getByName(name);
-
-            return {
-                load: (...args) => stub.load(...args),
-                async append(...args) {
-                    calls.append++;
-
-                    if (calls.append <= failures && !afterStore) {
-                        throw error;
-                    }
-
-                    const result = await stub.append(...args);
-
-                    if (calls.append <= failures) {
-                        throw error;
-                    }
-
-                    return result;
-                },
-            };
-        },
-    };
-
-    return { binding, calls };
+// An aggregate class that uses the binding FLAKY_STORE. Each test puts a faulty binding there.
+class FlakyUserAggregateRoot extends UserAggregateRoot {
+    static binding = 'FLAKY_STORE';
 }
+
+const reset = () => Object.assign(new Error('Durable Object reset because its code was updated.'), { durableObjectReset: true });
 
 beforeEach(() => {
     configure({
@@ -46,6 +22,10 @@ beforeEach(() => {
         consumers: import.meta.glob('./fixtures/consumers/*.js', { eager: true, import: 'default' }),
     });
     received.length = 0;
+});
+
+afterEach(() => {
+    delete env.FLAKY_STORE;
 });
 
 describe('AggregateRoot', () => {
@@ -86,7 +66,13 @@ describe('AggregateRoot', () => {
         await first.markActive().save();
         second.markActive();
 
-        await expect(second.save()).rejects.toBeInstanceOf(ConcurrencyError);
+        const error = await second.save().catch((caught) => caught);
+        expect(error).toBeInstanceOf(ConcurrencyError);
+        expect(error).toBeInstanceOf(DurableEventsError);
+        expect(error).toMatchObject({ code: 'CONCURRENCY', aggregateType: 'UserAggregateRoot', aggregateUlid: userUlid, expectedVersion: 1, actualVersion: 2 });
+        expect(error.storedEvents).toEqual([]);
+        expect(error.message).toContain('No new event is stored.');
+
         await expect(second.save()).rejects.toBeInstanceOf(ConcurrencyError);
         expect((await UserAggregateRoot.load(userUlid)).version).toBe(2);
     });
@@ -95,17 +81,13 @@ describe('AggregateRoot', () => {
         const userUlid = ulid();
         const user = await UserAggregateRoot.load(userUlid);
 
+        // save() takes its copy of the new events at once. Thus an event that recordThat() adds later is for the next save().
         const saving = user.create('otar@example.com', 'hash').save();
-
-        // Wait until save() calls the event store. The call needs I/O, thus it is still open.
-        for (let i = 0; i < 20; i++) {
-            await null;
-        }
-
         user.markActive();
         await saving;
-        await user.save();
+        expect(user.unsavedEvents.map((event) => event.meta.type)).toEqual(['UserMarkedActive']);
 
+        await user.save();
         const loaded = await UserAggregateRoot.load(userUlid);
         expect(loaded.version).toBe(2);
         expect(loaded.active).toBe(true);
@@ -126,14 +108,34 @@ describe('AggregateRoot', () => {
         const error = await user.create('fail@example.com', 'hash').markActive().save().catch((caught) => caught);
 
         expect(error).toBeInstanceOf(ConsumerError);
+        expect(error.code).toBe('CONSUMER_FAILED');
         expect(error.consumer).toBe('FailingConsumer');
         expect(error.event.meta.type).toBe('UserCreated');
         expect(error.cause.message).toBe('Consumer failure for the test.');
+        expect(error.undelivered.map((meta) => meta.version)).toEqual([1, 2]);
         expect(received).toEqual([]);
         expect((await UserAggregateRoot.load(userUlid)).version).toBe(2);
 
+        // A save() without new events delivers nothing.
         await user.save();
         expect(received).toEqual([]);
+    });
+
+    it('keeps the payloads out of the log data of a ConsumerError', async () => {
+        const user = await UserAggregateRoot.load(ulid());
+        const error = await user.create('fail@example.com', 'secret-hash').save().catch((caught) => caught);
+
+        expect(Object.keys(error)).not.toContain('event');
+        expect(Object.keys(error)).not.toContain('events');
+        expect(JSON.stringify(error)).not.toContain('fail@example.com');
+        expect(JSON.stringify(error)).not.toContain('secret-hash');
+        expect(error.toJSON()).toMatchObject({
+            code: 'CONSUMER_FAILED',
+            consumer: 'FailingConsumer',
+            event: { type: 'UserCreated', version: 1, aggregateUlid: user.ulid },
+            cause: { message: 'Consumer failure for the test.' },
+        });
+        expect(error.event.email).toBe('fail@example.com');
     });
 
     it('rejects events that are not valid', async () => {
@@ -145,13 +147,18 @@ describe('AggregateRoot', () => {
         class UserDeleted {}
         expect(() => user.recordThat(new UserDeleted())).toThrow('UserDeleted is not an event class');
 
-        const readOnly = new UserCreated('otar@example.com', 'hash');
-        Object.defineProperty(readOnly, 'email', { value: 'otar@example.com', enumerable: true, configurable: false });
-        expect(() => user.recordThat(readOnly)).toThrow('UserCreated.email is read-only');
+        const hidden = new UserCreated('otar@example.com', 'hash');
+        Object.defineProperty(hidden, 'secret', { value: 'x', enumerable: false });
+        expect(() => user.recordThat(hidden)).toThrow('UserCreated.secret is not enumerable');
+
+        const symbol = new UserCreated('otar@example.com', 'hash');
+        symbol[Symbol('id')] = 1;
+        expect(() => user.recordThat(symbol)).toThrow('has a property with a symbol key');
 
         const event = new UserCreated('otar@example.com', 'hash');
         user.recordThat(event);
-        expect(() => user.recordThat(event)).toThrow('"meta" is reserved');
+        expect(() => user.recordThat(event)).toThrow('this UserCreated object is recorded already');
+        expect(() => user.recordThat(user.unsavedEvents[0])).toThrow('"meta" is reserved');
         expect(user.version).toBe(1);
     });
 
@@ -173,6 +180,7 @@ describe('AggregateRoot', () => {
     });
 
     it('rejects a ULID that is not valid, and an aggregate from new', async () => {
+        await expect(UserAggregateRoot.load('01m6dph31jq5fh3fpgsx0ykf5x')).rejects.toMatchObject({ code: 'INVALID_ULID' });
         await expect(UserAggregateRoot.load('01m6dph31jq5fh3fpgsx0ykf5x')).rejects.toThrow('is not a valid ULID');
         expect(() => new UserAggregateRoot().create('otar@example.com', 'hash')).toThrow('make an aggregate with load()');
     });
@@ -191,12 +199,43 @@ describe('AggregateRoot', () => {
         expect(event.tags).toEqual([{ name: 'home' }]);
     });
 
-    it('rejects an event that is frozen already', async () => {
+    it('accepts a frozen event, and does not change the event object', async () => {
         const user = await UserAggregateRoot.load(ulid());
         const event = Object.freeze(new UserCreated('otar@example.com', 'hash'));
 
-        expect(() => user.recordThat(event)).toThrow('UserCreated is not extensible. Do not freeze or seal events');
-        expect(user.version).toBe(0);
+        await user.recordThat(event).save();
+        expect(Object.hasOwn(event, 'meta')).toBe(false);
+        expect(received[0]).not.toBe(event);
+        expect(received[0]).toBeInstanceOf(UserCreated);
+        expect(received[0].email).toBe('otar@example.com');
+    });
+
+    it('applies the same values that load() gives later', async () => {
+        class OrderPlaced {
+            #total = 10;
+
+            constructor() {
+                this.amount = -0;
+            }
+
+            get total() {
+                return this.#total;
+            }
+        }
+
+        class OrderAggregateRoot extends AggregateRoot {
+            totals = [];
+
+            applyEvents(event) {
+                // The copy has no private field, thus the getter throws a TypeError, at record and at load.
+                this.totals.push(event.total);
+            }
+        }
+
+        configure({ events: { './events/OrderPlaced.js': OrderPlaced } });
+        const order = await OrderAggregateRoot.load(ulid());
+        expect(() => order.recordThat(new OrderPlaced())).toThrow(TypeError);
+        expect(order.version).toBe(0);
     });
 
     it('rejects recordThat() in applyEvents()', async () => {
@@ -213,66 +252,6 @@ describe('AggregateRoot', () => {
         expect(aggregate.version).toBe(0);
     });
 
-    it('stores the events one time after a reset of the Durable Object', async () => {
-        const reset = Object.assign(new Error('Durable Object reset because its code was updated.'), { durableObjectReset: true });
-        const { binding, calls } = flakyBinding(reset, { afterStore: true });
-        env.FLAKY_STORE = binding;
-
-        class ResetUserAggregateRoot extends UserAggregateRoot {
-            static binding = 'FLAKY_STORE';
-        }
-
-        const user = await ResetUserAggregateRoot.load(ulid());
-        await user.create('otar@example.com', 'hash').markActive().save();
-
-        expect(calls.append).toBe(2);
-        expect((await env.EVENT_STORE.getByName('global').load(user.ulid)).rows).toHaveLength(2);
-        expect(received).toHaveLength(2);
-        delete env.FLAKY_STORE;
-    });
-
-    it('stores the rest of the events after a failed save() that stored the first ones', async () => {
-        const reset = Object.assign(new Error('Durable Object reset because its code was updated.'), { durableObjectReset: true });
-        const { binding } = flakyBinding(reset, { afterStore: true, failures: 2 });
-        env.FLAKY_STORE = binding;
-
-        class TwiceResetUserAggregateRoot extends UserAggregateRoot {
-            static binding = 'FLAKY_STORE';
-        }
-
-        const user = await TwiceResetUserAggregateRoot.load(ulid());
-        const saving = user.create('otar@example.com', 'hash').save();
-
-        // Wait until save() calls the event store, then record one more event.
-        for (let i = 0; i < 20; i++) {
-            await null;
-        }
-
-        user.markActive();
-        await expect(saving).rejects.toThrow('Durable Object reset');
-        await user.save();
-
-        expect((await env.EVENT_STORE.getByName('global').load(user.ulid)).rows).toHaveLength(2);
-        expect(received.map((event) => event.meta.type)).toEqual(['UserCreated', 'UserMarkedActive']);
-        delete env.FLAKY_STORE;
-    });
-
-    it('does not retry other errors', async () => {
-        const { binding, calls } = flakyBinding(new Error('Something else failed.'), { afterStore: false });
-        env.FLAKY_STORE = binding;
-
-        class FailingUserAggregateRoot extends UserAggregateRoot {
-            static binding = 'FLAKY_STORE';
-        }
-
-        const user = await FailingUserAggregateRoot.load(ulid());
-        await expect(user.create('otar@example.com', 'hash').save()).rejects.toThrow('Something else failed.');
-
-        expect(calls.append).toBe(1);
-        expect((await env.EVENT_STORE.getByName('global').load(user.ulid)).rows).toEqual([]);
-        delete env.FLAKY_STORE;
-    });
-
     it('rejects an async applyEvents()', async () => {
         class AsyncAggregateRoot extends AggregateRoot {
             async applyEvents() {}
@@ -282,10 +261,31 @@ describe('AggregateRoot', () => {
         expect(() => aggregate.recordThat(new UserCreated('otar@example.com', 'hash'))).toThrow('must be sync');
     });
 
-    it('rejects a payload that is too large, and stores nothing', async () => {
+    it('rejects a payload that is too large at once, and keeps the aggregate usable', async () => {
         const notes = await NoteAggregateRoot.load(ulid());
-        await expect(notes.add('x'.repeat(2_000_000)).save()).rejects.toThrow('The maximum is');
-        expect((await NoteAggregateRoot.load(notes.ulid)).version).toBe(0);
+
+        const error = (() => {
+            try {
+                notes.add('x'.repeat(2_000_000));
+            } catch (caught) {
+                return caught;
+            }
+        })();
+
+        expect(error).toMatchObject({ code: 'PAYLOAD_TOO_LARGE' });
+        expect(error.message).toContain('The maximum is');
+        expect(notes.version).toBe(0);
+        expect(notes.notes).toEqual([]);
+
+        await notes.add('Small').save();
+        expect((await NoteAggregateRoot.load(notes.ulid)).notes).toEqual(['Small']);
+    });
+
+    it('counts the payload size in UTF-8 bytes', async () => {
+        const notes = await NoteAggregateRoot.load(ulid());
+
+        // 700,000 characters of 3 bytes each: 2,100,000 bytes, but fewer characters than the maximum.
+        expect(() => notes.add('€'.repeat(700_000))).toThrow('The maximum is');
     });
 
     it('loads an aggregate only with its own class', async () => {
@@ -293,7 +293,106 @@ describe('AggregateRoot', () => {
 
         const userUlid = ulid();
         await (await UserAggregateRoot.load(userUlid)).create('otar@example.com', 'hash').save();
-        await expect(OtherAggregateRoot.load(userUlid)).rejects.toThrow('is a UserAggregateRoot, not a OtherAggregateRoot');
+
+        const error = await OtherAggregateRoot.load(userUlid).catch((caught) => caught);
+        expect(error.code).toBe('AGGREGATE_TYPE_MISMATCH');
+        expect(error.message).toContain(`${userUlid} belongs to UserAggregateRoot, not to OtherAggregateRoot.`);
+    });
+});
+
+describe('Retries', () => {
+    it('stores the events one time after a reset of the Durable Object', async () => {
+        const { binding, calls } = faultyBinding({ method: 'append', error: reset(), afterStore: true });
+        env.FLAKY_STORE = binding;
+
+        const user = await FlakyUserAggregateRoot.load(ulid());
+        await user.create('otar@example.com', 'hash').markActive().save();
+
+        // The first stub stays broken. The second try works only with a new stub.
+        expect(calls.append).toBe(2);
+        expect((await env.EVENT_STORE.getByName('global').load(user.ulid)).rows).toHaveLength(2);
+        expect(received).toHaveLength(2);
+    });
+
+    it('retries a reset before the event store gets the call', async () => {
+        const { binding, calls } = faultyBinding({ method: 'append', error: reset() });
+        env.FLAKY_STORE = binding;
+
+        const user = await FlakyUserAggregateRoot.load(ulid());
+        await user.create('otar@example.com', 'hash').save();
+
+        expect(calls.append).toBe(2);
+        expect((await env.EVENT_STORE.getByName('global').load(user.ulid)).rows).toHaveLength(1);
+    });
+
+    it('retries an error with retryable, but not with overloaded', async () => {
+        const retryable = Object.assign(new Error('Network connection lost.'), { retryable: true });
+        const first = faultyBinding({ method: 'append', error: retryable });
+        env.FLAKY_STORE = first.binding;
+
+        await (await FlakyUserAggregateRoot.load(ulid())).create('otar@example.com', 'hash').save();
+        expect(first.calls.append).toBe(2);
+
+        const overloaded = Object.assign(new Error('Durable Object is overloaded.'), { retryable: true, overloaded: true });
+        const second = faultyBinding({ method: 'append', error: overloaded });
+        env.FLAKY_STORE = second.binding;
+
+        const user = await FlakyUserAggregateRoot.load(ulid());
+        await expect(user.create('otar@example.com', 'hash').save()).rejects.toThrow('overloaded');
+        expect(second.calls.append).toBe(1);
+    });
+
+    it('tries a call three times at most', async () => {
+        const { binding, calls } = faultyBinding({ method: 'append', error: reset(), failures: 5 });
+        env.FLAKY_STORE = binding;
+
+        const user = await FlakyUserAggregateRoot.load(ulid());
+        await expect(user.create('otar@example.com', 'hash').save()).rejects.toThrow('Durable Object reset');
+        expect(calls.append).toBe(3);
+    });
+
+    it('retries load() after a reset', async () => {
+        const userUlid = ulid();
+        await (await UserAggregateRoot.load(userUlid)).create('otar@example.com', 'hash').save();
+
+        // The aggregate type of the stored events is UserAggregateRoot, thus the test uses a binding override on it.
+        const { binding, calls } = faultyBinding({ method: 'load', error: reset() });
+        env.FLAKY_STORE = binding;
+
+        class FlakyLoadUserAggregateRoot extends AggregateRoot {
+            static binding = 'FLAKY_STORE';
+            static formerNames = ['UserAggregateRoot'];
+        }
+
+        expect((await FlakyLoadUserAggregateRoot.load(userUlid)).version).toBe(1);
+        expect(calls.load).toBe(2);
+    });
+
+    it('stores the rest of the events after a failed save() that stored the first ones', async () => {
+        const { binding } = faultyBinding({ method: 'append', error: reset(), afterStore: true, failures: 3 });
+        env.FLAKY_STORE = binding;
+
+        const user = await FlakyUserAggregateRoot.load(ulid());
+        const saving = user.create('otar@example.com', 'hash').save();
+
+        // save() took its copy of the new events. This event is for the next save().
+        user.markActive();
+        await expect(saving).rejects.toThrow('Durable Object reset');
+        await user.save();
+
+        expect((await env.EVENT_STORE.getByName('global').load(user.ulid)).rows).toHaveLength(2);
+        expect(received.map((event) => event.meta.type)).toEqual(['UserCreated', 'UserMarkedActive']);
+    });
+
+    it('does not retry other errors', async () => {
+        const { binding, calls } = faultyBinding({ method: 'append', error: new Error('Something else failed.') });
+        env.FLAKY_STORE = binding;
+
+        const user = await FlakyUserAggregateRoot.load(ulid());
+        await expect(user.create('otar@example.com', 'hash').save()).rejects.toThrow('Something else failed.');
+
+        expect(calls.append).toBe(1);
+        expect((await env.EVENT_STORE.getByName('global').load(user.ulid)).rows).toEqual([]);
     });
 });
 
@@ -322,28 +421,33 @@ describe('EventStore', () => {
 
     it('loads an aggregate of more than 32 MiB in pages', async () => {
         const notes = await NoteAggregateRoot.load(ulid());
-        const text = 'x'.repeat(1_800_000);
 
         // Two save() calls, because one RPC call can have a maximum of 32 MiB.
         for (let save = 0; save < 2; save++) {
             for (let i = 0; i < 10; i++) {
-                notes.add(text);
+                notes.add(`${save * 10 + i + 1}:`.padEnd(1_800_000, 'x'));
             }
 
             await notes.save();
         }
 
-        const firstPage = await env.EVENT_STORE.getByName(notes.ulid).load(notes.ulid);
+        const store = env.EVENT_STORE.getByName(notes.ulid);
+        const firstPage = await store.load(notes.ulid);
         expect(firstPage.complete).toBe(false);
-        expect(firstPage.rows).toHaveLength(4);
+        expect(firstPage.rows.map((row) => row.version)).toEqual([1, 2, 3, 4]);
 
+        const secondPage = await store.load(notes.ulid, 4);
+        expect(secondPage.rows.map((row) => row.version)).toEqual([5, 6, 7, 8]);
+
+        // Each note starts with its number. A lost or a repeated row at a page boundary changes the list.
         const loaded = await NoteAggregateRoot.load(notes.ulid);
         expect(loaded.version).toBe(20);
-        expect(loaded.notes.every((note) => note === text)).toBe(true);
+        expect(loaded.notes).toHaveLength(20);
+        expect(loaded.notes.map((note) => Number.parseInt(note, 10))).toEqual(Array.from({ length: 20 }, (value, index) => index + 1));
 
         await loaded.add('One more').save();
         expect((await NoteAggregateRoot.load(notes.ulid)).version).toBe(21);
-    });
+    }, 30_000);
 
     it('accepts a retry of an append() after a lost response', async () => {
         const store = env.EVENT_STORE.getByName('global');
@@ -355,7 +459,7 @@ describe('EventStore', () => {
         expect((await store.load(aggregateUlid)).rows).toHaveLength(1);
 
         const otherEvent = { ...event, eventUlid: ulid() };
-        expect(await store.append('UserAggregateRoot', aggregateUlid, 0, [otherEvent])).toEqual({ stored: false, lastVersion: 1 });
+        expect(await store.append('UserAggregateRoot', aggregateUlid, 0, [otherEvent])).toEqual({ stored: false, lastVersion: 1, storedCount: 0 });
     });
 
     it('stores only the rest of a batch whose first part is stored already', async () => {
@@ -377,8 +481,25 @@ describe('EventStore', () => {
         const second = { ...stored, eventUlid: ulid(), version: 2, type: 'UserMarkedActive' };
 
         await store.append('UserAggregateRoot', aggregateUlid, 0, [stored]);
-        expect(await store.append('UserAggregateRoot', aggregateUlid, 0, [other, second])).toEqual({ stored: false, lastVersion: 1 });
+        expect(await store.append('UserAggregateRoot', aggregateUlid, 0, [other, second])).toEqual({ stored: false, lastVersion: 1, storedCount: 0 });
         expect((await store.load(aggregateUlid)).rows).toHaveLength(1);
+    });
+
+    it('compares all stored events of a batch, not only the last one', async () => {
+        const store = env.EVENT_STORE.getByName('global');
+        const aggregateUlid = ulid();
+        const first = { eventUlid: ulid(), version: 1, type: 'UserCreated', schemaVersion: 1, payload: '{}', createdAt: new Date().toISOString() };
+        const second = { ...first, eventUlid: ulid(), version: 2, type: 'UserMarkedActive' };
+        const other = { ...first, eventUlid: ulid() };
+
+        await store.append('UserAggregateRoot', aggregateUlid, 0, [first, second]);
+
+        // The second event is the stored one, but the first event is another event.
+        expect(await store.append('UserAggregateRoot', aggregateUlid, 0, [other, second])).toEqual({ stored: false, lastVersion: 2, storedCount: 0 });
+
+        // The first event is stored, and another event is at version 2.
+        expect(await store.append('UserAggregateRoot', aggregateUlid, 0, [first, { ...second, eventUlid: ulid() }]))
+            .toEqual({ stored: false, lastVersion: 2, storedCount: 1 });
     });
 
     it('stores nothing for a load() of an unknown aggregate', async () => {

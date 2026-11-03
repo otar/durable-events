@@ -1,18 +1,40 @@
 {
   "name": "durable-events",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Simple event sourcing for Cloudflare Workers, with a Durable Object as the event store.",
   "license": "MIT",
   "type": "module",
-  "exports": "./src/index.js",
+  "types": "./src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "default": "./src/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/otar/durable-events.git"
+  },
+  "homepage": "https://github.com/otar/durable-events#readme",
+  "bugs": "https://github.com/otar/durable-events/issues",
+  "keywords": [
+    "cloudflare-workers",
+    "durable-objects",
+    "event-sourcing",
+    "cqrs"
+  ],
   "files": [
     "src"
   ],
   "scripts": {
-    "test": "vitest run"
+    "test": "vitest run",
+    "typecheck": "tsc -p test/types"
   },
   "devDependencies": {
     "@cloudflare/vitest-plugin": "^1.4.12",
+    "@cloudflare/workers-types": "^5.20261103.1",
+    "typescript": "^7.0.2",
     "vitest": "^5.0.5",
     "wrangler": "^4.156.1"
   }
