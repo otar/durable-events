@@ -59,7 +59,7 @@ This file lists the changes of each version. The format follows [Keep a Changelo
 
 ### Upgrade from 0.2 to 0.3
 
-1. Make sure that each consumer is safe to run again for the same event. A consumer must not depend on the order of the calls. For example, keep the version of each row of a read model. Change a row only for a newer event (see `BalanceProjection` in the README, or `UserProjection` in [docs/reference.md](docs/reference.md#consumers)).
+1. Make sure that each consumer is safe to run again for the same event. A consumer must not depend on the order of the calls. For example, keep the version of each row of a read model, and change a row only for a newer event (see `UserProjection` in [docs/reference.md](docs/reference.md#consumers)). Or use the event ULID as the key of a row for each event (see `TransactionList` in the README).
 2. Use `error.code` for the errors of the library.
 3. If your code reads `meta` from the object that it gave to `recordThat()`, read `unsavedEvents` instead.
 4. Rename the fields of your aggregates that have the names `ulid`, `version`, `unsavedEvents`, `recordThat`, or `save`.

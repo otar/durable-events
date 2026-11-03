@@ -14,10 +14,10 @@ await account.withdraw(80).save();
 ## Features
 
 - **Plain classes, no ceremony.** An event is a class with a constructor. An aggregate has commands and one `applyEvents()` method. No decorators, no code generation, no runtime dependencies.
-- **Safe under concurrency.** Each `save()` checks the version in one SQLite transaction. Two requests cannot both withdraw the last 80 €: the second one gets a `ConcurrencyError`, and your code runs the command again on fresh state.
-- **Ordered, at-least-once delivery, without a queue.** A lease in the event store gives each consumer the events of an aggregate in version order. If a Worker stops halfway, the next `save()` or a cron `redeliver()` continues where it stopped.
+- **Safe under concurrency.** Each `save()` checks the version in one SQLite transaction. Two requests cannot both spend the same money: the second one gets a `ConcurrencyError`, and your code runs the command again on fresh state.
+- **Ordered, at-least-once delivery, without a queue.** Each consumer gets the events of an aggregate in version order. The event store remembers how far each delivery got. If a Worker stops halfway, its claim on the delivery expires after a minute, and a later `save()` or a cron `redeliver()` picks up from there.
 - **Read models that you can rebuild.** `replay()` gives the stored history to a new or a repaired consumer, page by page.
-- **Events that can change.** Upcasters update old payloads when the library reads them, and `formerNames` keeps renamed classes loading. The stored events never change.
+- **Events that can change.** Upcasters update old payloads when the library reads them, and `formerNames` keeps renamed classes loading. Neither one rewrites the stored events.
 - **Your choice of scale and location.** One event store for all aggregates, one for each aggregate, or one for each tenant. Keep the data in the EU with a jurisdiction.
 - **Privacy built in.** `forget()` erases the payloads of an aggregate and tells each consumer to erase its copy.
 - **Tests without infrastructure.** `fromHistory()` makes an aggregate from events in memory, thus a test of a rule needs no event store.
@@ -47,6 +47,8 @@ export default class MoneyWithdrawn {
 }
 ```
 
+Each property of an event must be a JSON value: a string, a finite number, a boolean, `null`, an array, or a plain object. For a date, use an ISO 8601 string. When the library loads a stored event, it does not run the constructor.
+
 The aggregate applies the rules. A command records an event, and `applyEvents()` changes the state:
 
 ```js
@@ -59,10 +61,14 @@ export default class AccountAggregateRoot extends AggregateRoot {
     balance = 0;
 
     deposit(amount) {
+        checkAmount(amount);
+
         return this.recordThat(new MoneyDeposited(amount));
     }
 
     withdraw(amount) {
+        checkAmount(amount);
+
         if (amount > this.balance) {
             throw new RangeError('The balance is too low.');
         }
@@ -83,9 +89,16 @@ export default class AccountAggregateRoot extends AggregateRoot {
         }
     }
 }
+
+// A negative amount, or a string from the JSON of a request, must not change the balance.
+function checkAmount(amount) {
+    if (!Number.isSafeInteger(amount) || amount <= 0) {
+        throw new RangeError('The amount must be an integer of 1 or more.');
+    }
+}
 ```
 
-A consumer keeps a read model. This one writes the balance of each account to D1:
+A consumer keeps a read model. This one writes the balance of each account to D1. The number at the start of the file name sets the order of the consumers:
 
 ```js
 // src/consumers/10-BalanceProjection.js
@@ -102,6 +115,7 @@ export default class BalanceProjection extends EventConsumer {
         }
 
         const { aggregateUlid, version } = event.meta;
+        // An event without an amount also changes the version. Else the version check rejects all later events of the account.
         const change = event instanceof MoneyDeposited ? event.amount : event instanceof MoneyWithdrawn ? -event.amount : 0;
 
         // The version check: each event changes the row one time, also if the library gives the event again.
@@ -117,8 +131,9 @@ The Worker runs the commands:
 
 ```js
 // src/index.js
+// Gives the events and the consumers to the library. See step 4 of "Get started".
 import './event-sourcing.js';
-import { ConcurrencyError, isUlid } from 'durable-events';
+import { ConcurrencyError, ConsumerError, isUlid } from 'durable-events';
 import AccountAggregateRoot from './aggregates/AccountAggregateRoot.js';
 
 // The event store is a Durable Object class. Export it from the Worker entry.
@@ -127,6 +142,11 @@ export { EventStore } from 'durable-events';
 export default {
     async fetch(request) {
         const { pathname } = new URL(request.url);
+
+        if (pathname !== '/deposit' && pathname !== '/withdraw') {
+            return new Response('Not found.', { status: 404 });
+        }
+
         const { accountUlid, amount } = await request.json();
 
         if (!isUlid(accountUlid)) {
@@ -152,6 +172,12 @@ export default {
                 return new Response('The account changed. Try again.', { status: 409 });
             }
 
+            if (error instanceof ConsumerError) {
+                // The event is stored, and the next delivery gives it again. Thus the client must not send the request again.
+                console.error(error.toJSON());
+                return Response.json({ balance: account.balance }, { status: 202 });
+            }
+
             throw error;
         }
 
@@ -162,9 +188,12 @@ export default {
 
 `save()` does these steps:
 
-1. The event store compares the version of the account with the version that `load()` gave. If they are equal, it stores the new event. Both steps are in one transaction.
-2. `BalanceProjection` gets the event and updates the `balances` table.
-3. If another request changed the account after `load()`, `save()` stores nothing and throws a `ConcurrencyError`.
+1. The event store compares the version of the account with the version that `load()` gave.
+2. If another request changed the account after `load()`, the versions are different. Then the event store stores nothing, and `save()` throws a `ConcurrencyError`.
+3. If the versions are equal, the event store stores the new event. The comparison and the write are in one transaction.
+4. `BalanceProjection` gets the event and updates the `balances` table.
+
+If `BalanceProjection` fails, the event stays stored, and `save()` throws a `ConsumerError`. The next delivery gives the event to the consumers again (see [Continue after a failure](#continue-after-a-failure)).
 
 ## Get started
 
@@ -224,7 +253,17 @@ export default {
    npx vite dev
    ```
 
-For the requirements, a setup without Vite, and all options, read the [reference](docs/reference.md#install).
+6. In a second terminal, send a deposit and a withdrawal. Then show the `balances` table:
+
+   ```bash
+   curl http://localhost:5173/deposit -d '{"accountUlid":"01ARZ3NDEKTSV4RRFFQ69G5FAV","amount":10000}'
+   curl http://localhost:5173/withdraw -d '{"accountUlid":"01ARZ3NDEKTSV4RRFFQ69G5FAV","amount":2500}'
+   npx wrangler d1 execute DB --local --command "SELECT * FROM balances"
+   ```
+
+   The Worker returns `{"balance":10000}`, then `{"balance":7500}`. For a ULID without events, `load()` returns an empty account with version 0. Thus the first deposit opens the account. In your code, `AccountAggregateRoot.start()` makes a new account with a new ULID, without a call to the event store.
+
+Before the first deploy, create the D1 database with `npx wrangler d1 create bank`, and put its ID in place of `<id>`. Then make the `balances` table again, with `--remote` in place of `--local`. For the deploy, read [Run and deploy](docs/reference.md#run-and-deploy). For the requirements, a setup without Vite, and all options, read the [reference](docs/reference.md#install).
 
 ## Use cases
 
@@ -262,7 +301,7 @@ Why it works: the rule runs on the newest state, and the event store accepts a c
 
 ### Show a list of transactions
 
-A second read model keeps one row for each transaction. A save can record more than one event. `handleAll()` gets all events of a batch in one call, thus one D1 call writes all rows:
+A second read model keeps one row for each transaction. One `save()` can store more than one event. `handleAll()` gets all events of a batch in one call: the new events of one `save()`, or one page of stored events. Thus one D1 call writes all rows:
 
 ```js
 // src/consumers/20-TransactionList.js
@@ -287,14 +326,20 @@ export default class TransactionList extends EventConsumer {
 }
 ```
 
-Why it works: the library gives each event at least one time, in version order for each aggregate. A consumer must be safe to run again for the same event. There are two methods:
+Make the table with the event ULID as the primary key, because `ON CONFLICT (event_ulid)` needs this key:
 
-- A row that changes, for example a balance: keep the version of the last event in the row. Change the row only for the next version.
-- A row for each event, for example a transaction: use the event ULID as the key.
+```bash
+npx wrangler d1 execute DB --local --command "CREATE TABLE transactions (event_ulid TEXT PRIMARY KEY, account_ulid TEXT NOT NULL, amount INTEGER NOT NULL, created_at TEXT NOT NULL)"
+```
+
+Why it works: the library gives each event at least one time, in version order for each aggregate. A consumer must be safe to run again for the same event. There are two ways:
+
+- A row that changes, for example a balance: keep the version of the last event in the row. Change the row only for the next version. This needs the version order of the normal delivery.
+- A row for each event, for example a transaction: use the event ULID as the key. This works in any order, also with `replay()`.
 
 ### Send an email one time
 
-An email is a side effect. You cannot take it back, and a read model can fail before it:
+An email is a side effect. You cannot take it back. Thus send the receipt only one time, and only after the read models have the withdrawal:
 
 ```js
 // src/consumers/90-ReceiptEmail.js
@@ -335,7 +380,7 @@ export default {
             // ... load, command, save(), as in the example.
         } catch (error) {
             if (error instanceof ConsumerError) {
-                // The events are stored. toJSON() has no payloads, thus the log has no personal data.
+                // The events are stored. toJSON() gives the data for a log, without the payloads.
                 console.error(error.toJSON());
                 return new Response(null, { status: 202 });
             }
@@ -360,11 +405,12 @@ A consumer that is not important, for example analytics, must not stop the other
 ```js
 export default class Analytics extends EventConsumer {
     // If this consumer fails, the other consumers still get the events.
+    // This consumer does not get these events again. Use replay() to repair its data.
     static independent = true;
 }
 ```
 
-Why it works: the event store keeps a delivery cursor for each aggregate. A consumer error does not move the cursor. Thus the next delivery starts again at the first event that not all consumers got. There is no queue to run. To see if deliveries wait, read `pendingDeliveries` from `env.EVENT_STORE.getByName('global').stats()`.
+Why it works: the event store keeps a delivery cursor for each aggregate. The cursor moves only after all consumers that are not independent get the events without an error. Thus, after an error of such a consumer, the next delivery gives the same events again. There is no queue to run. To see if deliveries wait, read `pendingDeliveries` from `env.EVENT_STORE.getByName('global').stats()`.
 
 ### Give each tenant its own event store
 
@@ -388,17 +434,22 @@ export default class AccountAggregateRoot extends AggregateRoot {
 configure({
     events: import.meta.glob('./events/*.js', { eager: true, import: 'default' }),
     consumers: import.meta.glob('./consumers/*.js', { eager: true, import: 'default' }),
-    jurisdiction: 'eu',
+    // Only the production build gets the jurisdiction.
+    jurisdiction: import.meta.env.PROD ? 'eu' : undefined,
 });
 ```
 
+Local workerd does not support a jurisdiction: each call to the event store throws an error. Thus the code gives the jurisdiction only to the production build. Then `vite dev` and the tests work, but `vite preview` fails, because it runs the production build.
+
 Why it works: each instance is a separate SQLite database with its own limits. A tenant cannot fill the storage of another tenant.
+
+Each instance also has its own deliveries and its own history. Thus `redeliver()`, `replay()`, and `stats()` work on one instance: the `'global'` instance by default. For a tenant, give its name, for example `redeliver({ store: 'tenant-acme' })`. With a jurisdiction, get the instance for `stats()` with `env.EVENT_STORE.jurisdiction('eu').getByName('global')`. A Worker cannot list the instances of a binding. Thus a cron `redeliver()` and a `replay()` of all events are not possible for `'per-aggregate'` instances. For them, the next `save()` or `AccountAggregateRoot.redeliver(accountUlid)` delivers the events.
 
 CAUTION: Select the instances and the jurisdiction before production. The library does not move stored events to another instance.
 
 ### Change an event without a migration
 
-The stored events never change. When the shape of an event changes, an upcaster changes the old payloads when the library reads them:
+When the shape of an event changes, an upcaster changes each old payload when the library reads it. The stored payload stays the same:
 
 ```js
 // src/events/MoneyDeposited.js
@@ -415,6 +466,8 @@ export default class MoneyDeposited {
 }
 ```
 
+Then give the currency in each new event, for example `new MoneyDeposited(amount, 'EUR')` in `deposit()`. Without it, `recordThat()` throws an error, because `undefined` is not a JSON value.
+
 A renamed class keeps its stored events with `formerNames`:
 
 ```js
@@ -430,11 +483,14 @@ export default class MoneyWithdrawn {
 
 Why it works: the event store keeps the schema version of each event. The library runs only the missing upcasters, in `load()`, in each delivery, and in `replay()`. Thus `applyEvents()` and the consumers always get the current shape.
 
+CAUTION: Older code cannot read a newer event: an event of a new class, of a new name, or of a newer schema version. Then `load()`, a delivery, and `replay()` fail with the code `UNKNOWN_EVENT`, for example after a rollback or during a gradual deployment. Add upcasters only at the end, and never remove one. See [Run and deploy](docs/reference.md#run-and-deploy).
+
 ### Add a read model for the old events
 
 A new report needs all transactions since the first day. `replay()` gives the stored events to the new consumer, in the order of storage:
 
 ```js
+import { env } from 'cloudflare:workers';
 import { replay } from 'durable-events';
 import MonthlyReport from './consumers/30-MonthlyReport.js';
 
@@ -447,6 +503,10 @@ await env.KV.put('monthly-report-cursor', String(lastSequence));
 ```
 
 Why it works: the event store keeps each event, with a sequence number. Thus a read model that starts today can get the full history. `replay()` reads one event store instance, the `'global'` instance by default.
+
+The new consumer is in `src/consumers/`. Thus it also gets the new events of each `save()` during the replay. It can get an event two times, and an older event after a newer event. Make it safe for any order: use the event ULID as the key, as `TransactionList` does.
+
+CAUTION: Do not fill a row with a next-version check, as in `BalanceProjection`, with `replay()` while the Worker runs. A new event can come before the replay gives the older events of its aggregate. Then the row stops at an old version, and it ignores all later events.
 
 ### Erase a customer
 
@@ -467,9 +527,11 @@ export default class BalanceProjection extends EventConsumer {
 }
 ```
 
+Each consumer that keeps data of the aggregate needs its own `forget()`. For example, `TransactionList` needs a `forget()` with `DELETE FROM transactions WHERE account_ulid = ?`.
+
 After `forget()`, `load()` and `save()` of the account throw an error with the code `AGGREGATE_FORGOTTEN`, and `replay()` does not give its events.
 
-Why it works: the event store keeps the versions and erases only the payloads. Thus nobody can start the aggregate again with the same ULID. Never put secrets, for example passwords or tokens, in an event. For more about personal data in events, read [Secrets and personal data](docs/reference.md#secrets-and-personal-data).
+Why it works: the event store erases only the payloads. It keeps the versions, and it keeps the ULID in a list of forgotten aggregates. Thus nobody can start the aggregate again with the same ULID. Never put secrets, for example passwords or tokens, in an event. For more about personal data in events, read [Secrets and personal data](docs/reference.md#secrets-and-personal-data).
 
 ### Test a rule without a database
 
@@ -479,6 +541,7 @@ Why it works: the event store keeps the versions and erases only the payloads. T
 // test/AccountAggregateRoot.test.js
 import { expect, it } from 'vitest';
 import { ulid } from 'durable-events';
+// fromHistory() needs configure().
 import '../src/event-sourcing.js';
 import AccountAggregateRoot from '../src/aggregates/AccountAggregateRoot.js';
 import MoneyDeposited from '../src/events/MoneyDeposited.js';

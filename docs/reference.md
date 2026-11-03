@@ -292,7 +292,7 @@ Rules for an aggregate:
 
 Each file in `src/consumers/` has one class that extends `EventConsumer`. The file name does not need to be the class name. `configure()` makes one instance of each consumer. Thus a consumer must not keep the state of a request.
 
-Each consumer gets the new events of all aggregates. If `handle()` has no `case` for an event, the consumer ignores the event.
+A projector is a consumer that writes a read model. A reactor is a consumer that makes a side effect, for example an email or a new `save()`. Each consumer gets the new events of all aggregates. If `handle()` has no `case` for an event, the consumer ignores the event.
 
 ```js
 // src/consumers/10-UserProjection.js
@@ -338,7 +338,7 @@ This consumer needs the `users` table in D1:
 npx wrangler d1 execute DB --local --command "CREATE TABLE users (ulid TEXT PRIMARY KEY, email TEXT NOT NULL, active INTEGER NOT NULL, version INTEGER NOT NULL)"
 ```
 
-The library can give an event to a consumer more than one time. After a long delivery, a consumer can also get an older event after a newer event (see [Delivery](#delivery)). Thus a consumer must be safe to run again, and it must not depend on the order of the calls. The `version` column does this for `UserProjection`: an event that is not newer than the row changes nothing.
+The library can give an event to a consumer more than one time. After a long delivery, a consumer can also get an older event after a newer event (see [Delivery](#delivery)). Thus a consumer must be safe to run again, and it must not depend on the order of the calls. The `version` column makes `UserProjection` safe to run again: an event that is not newer than the row changes nothing. For a consumer that must accept any order, for example during `replay()`, use the event ULID as the key of a row for each event.
 
 Members of a consumer:
 
@@ -660,7 +660,7 @@ configure({
 });
 ```
 
-- `jurisdiction`: the instances keep their data in this jurisdiction, for example `'eu'`.
+- `jurisdiction`: the instances keep their data in this jurisdiction, for example `'eu'`. Local workerd does not support a jurisdiction: each call to the event store throws an error. Thus give it only to the production build, for example `jurisdiction: import.meta.env.PROD ? 'eu' : undefined` with Vite. Without Vite, use a variable of the Wrangler environment.
 - `locationHint`: Cloudflare makes a new instance near this location, for example `'weur'`. The hint applies only when Cloudflare makes the instance, at its first call. It does not move an instance.
 
 CAUTION: Select the jurisdiction before production. In a jurisdiction, the same name gives another instance. Thus after a change, the stored aggregates look empty.
