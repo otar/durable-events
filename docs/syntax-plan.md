@@ -930,7 +930,7 @@ Version 0.3.0 changed these statements of the plan. The README has the current b
 - Section 4.2: the names `meta` and `constructor` are reserved. A property with a symbol key, and a property that is not enumerable, cause an error.
 - Section 5.1 and section 5.2: the members `start()`, `fromHistory()`, `forget()`, `redeliver()`, `unsavedEvents`, and `storeName` are new. `load()` and `start()` throw an error for a field with the name `ulid`, `version`, `unsavedEvents`, `recordThat`, or `save`.
 - Section 6.3: the library has `replay()`.
-- Section 8.3 and section 8.4: the event store also has the tables `deliveries` and `forgotten`, and the RPC methods `ack()`, `claim()`, `undelivered()`, `readAll()`, `forget()`, and `stats()`. After a retry, `append()` compares each stored event of the batch, not only the last one.
+- Section 8.3 and section 8.4: the event store also has the tables `deliveries` and `forgotten`, and the RPC methods `ack()`, `claim()`, `undelivered()`, `readAll()`, `forget()`, `activeLease()`, and `stats()`. After a retry, `append()` compares each stored event of the batch, not only the last one.
 - Section 8.6: with consumers, one `save()` of one event writes 4 rows: 2 for the event, and 2 for the delivery row (measured in local workerd).
 - Section 8.7: `recordThat()` checks the size of each payload.
 - Section 9: the library also exports `DurableEventsError`, `redeliver()`, and `replay()`. `configure()` also has the options `locationHint` and `jurisdiction`.

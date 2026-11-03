@@ -7,9 +7,9 @@ This file lists the changes of each version. The format follows [Keep a Changelo
 ### Added
 
 - Delivery in order, with a lease. The event store keeps a delivery cursor and a lease for each aggregate, in the new table `deliveries`. The consumers get the events of each aggregate in version order, at least one time.
-- `redeliver(options)` and `AggregateRoot.redeliver(ulid)`. They deliver the events that not all consumers got, for example after a consumer error. Use `redeliver()` in a cron trigger.
+- `redeliver(options)` and `AggregateRoot.redeliver(ulid)`. They deliver the events that not all consumers got, for example after a consumer error. Use `redeliver()` in a cron trigger. They need consumers, and `redeliver()` of a class checks the aggregate type.
 - `replay(options)`. It gives the stored events of one event store instance to consumers again, in the order of storage. A `ConsumerError` from `replay()` has `resumeAfter`.
-- `AggregateRoot.forget(ulid)` and the consumer method `forget(aggregateUlid, aggregateType)`. `forget()` erases the payloads of an aggregate, and the new table `forgotten` keeps its ULID. Then `load()` and `save()` throw an error with the code `AGGREGATE_FORGOTTEN`.
+- `AggregateRoot.forget(ulid)` and the consumer method `forget(aggregateUlid, aggregateType)`. `forget()` erases the payloads of an aggregate, and the new table `forgotten` keeps its ULID. Then `load()` and `save()` throw an error with the code `AGGREGATE_FORGOTTEN`. A delivery of the aggregate that runs at the same time stops. For a delivery in another request, `forget()` waits until the delivery reports its batch, then it calls `forget()` of the consumers.
 - `AggregateRoot.start(ulid?)`: a new, empty aggregate, without a call to the event store.
 - `AggregateRoot.fromHistory(ulid, events)` and the getter `unsavedEvents`, for tests of aggregates.
 - `static storeName`: one event store instance with a name for all aggregates of a class.
@@ -19,7 +19,7 @@ This file lists the changes of each version. The format follows [Keep a Changelo
 - `DurableEventsError`: the base class of all errors of the library, with a `code`.
 - The fields `aggregateType`, `aggregateUlid`, `expectedVersion`, `actualVersion`, and `storedEvents` of `ConcurrencyError`.
 - The fields `aggregateUlid`, `events`, `failures`, `undelivered`, and `resumeAfter` of `ConsumerError`, and its method `toJSON()`.
-- The RPC methods `ack()`, `claim()`, `undelivered()`, `readAll()`, `forget()`, and `stats()` of the event store.
+- The RPC methods `ack()`, `claim()`, `undelivered()`, `readAll()`, `forget()`, `activeLease()`, and `stats()` of the event store. A delivery page has 100 events at most.
 - Without Vite, a file with the former name of an event class can export the renamed class. Then the stored events with the former name load.
 - TypeScript declarations.
 

@@ -28,7 +28,7 @@ Then install the build tools:
 npm install -D vite @cloudflare/vite-plugin wrangler
 ```
 
-Requirements: SQLite-backed Durable Objects, and a Workers runtime with `getByName()` and the `waitUntil` import of `cloudflare:workers` (August 2025 or later). The library is tested with wrangler 4.156.1 and the compatibility dates 2026-04-01 to 2026-11-01. The package includes TypeScript declarations.
+Requirements: SQLite-backed Durable Objects, and a Workers runtime with `getByName()` and the `waitUntil` import of `cloudflare:workers` (August 2025 or later). The library is tested with wrangler 4.156.2 and the compatibility dates 2026-04-01 to 2026-11-01. The package includes TypeScript declarations.
 
 Your `package.json` must have `"type": "module"`. Vite finds the event and consumer files, thus you keep no lists. For a project without Vite, see [Without Vite](#without-vite).
 
@@ -138,6 +138,11 @@ const erased = await UserAggregateRoot.forget(userUlid);
 - The event store keeps the metadata of each event: the ULIDs, the types, the version, and the time.
 
 If `forget()` of a consumer throws an error, the other consumers still run. Then `forget()` throws a `ConsumerError`, and the payloads are erased already. Repair the consumer. Then call `forget()` again.
+
+A delivery of the aggregate can run at the same time as `forget()`. Then `forget()` stops it, so that no consumer gets an event of the aggregate after its own `forget()`:
+
+- A delivery in the same isolate stops at once, also in a batch that it has in memory. This includes a consumer that calls `forget()` for the aggregate of its event.
+- For a delivery in another request, `forget()` waits until the delivery reports its batch. Then the delivery stops. `forget()` waits for approximately 70 seconds at most, because a lease expires after 60 seconds.
 
 For personal data that must be in events, encrypt the data with a key for each person. Keep the keys in a table where you can delete a key, for example in D1. If you delete the key of a person, nobody can read the data of that person in the events (crypto-shredding).
 
@@ -331,7 +336,7 @@ Members of a consumer:
 | `static independent` | `true`: if this consumer fails, the other consumers still get the events. This consumer does not get the events of the failed delivery again. Repair its data with `replay()`. The default is `false`. |
 | `static replay` | `false`: `replay()` does not run this consumer, for example a consumer that sends emails. The default is `true`. |
 
-The library delivers in consumer-major order. The first consumer gets all events of a batch, then the next consumer gets them. A batch is the new events of one `save()`, or one page of stored events.
+The library delivers in consumer-major order. The first consumer gets all events of a batch, then the next consumer gets them. A batch is the new events of one `save()`, or one page of stored events. A page has 100 events at most.
 
 The order of the consumers:
 
@@ -529,11 +534,13 @@ The options of `redeliver()`:
 |---|---|---|
 | `store` | `'global'` | The name of the event store instance. |
 | `binding` | The `binding` of `configure()` | The name of the Durable Object binding, for example for a class with `static binding`. |
-| `limit` | `100` | The maximum number of aggregates for one call. |
+| `limit` | `100` | The maximum number of aggregates for one call: an integer of 1 or more. |
 
 `redeliver()` returns `{ aggregates, events, errors }`: the number of aggregates without an error, the number of delivered events, and one `{ aggregateUlid, error }` item for each aggregate with an error. An error of one aggregate does not stop the other aggregates. `redeliver()` takes only the aggregates without an active lease, the oldest first.
 
-For one aggregate, call `redeliver()` of its class. It returns the number of delivered events. If there is nothing to deliver, or if another call delivers the events now, it returns 0.
+For one aggregate, call `redeliver()` of its class. It returns the number of delivered events. If there is nothing to deliver, or if another call delivers the events now, it returns 0. If the ULID belongs to an aggregate of another class, it throws an error with the code `AGGREGATE_TYPE_MISMATCH`.
+
+`redeliver()` needs the consumers of `configure()`. Without consumers, it throws an error with the code `USAGE`, because it would mark the events as delivered.
 
 ```js
 const delivered = await UserAggregateRoot.redeliver(userUlid);
@@ -606,7 +613,7 @@ export default class UserAggregateRoot extends AggregateRoot {
 }
 ```
 
-- `'global'`: one Durable Object instance keeps the events of all `'global'` aggregates. They share its limits: 10 GB of storage (then `save()` fails with `SQLITE_FULL`), approximately 100 to 250 commands each second, and one location near its first request.
+- `'global'`: one Durable Object instance keeps the events of all `'global'` aggregates. They share its limits: 10 GB of storage (then `save()` fails with `SQLITE_FULL`), approximately 70 to 170 commands each second, and one location near its first request. With consumers, one command makes 3 calls to the instance: `load()`, the store call, and one delivery report.
 - `'per-aggregate'`: each aggregate has its own instance. Use this mode for many aggregates, or for users in many regions. For this mode, a sweep with `redeliver()` and one `replay()` of all events are not possible.
 
 `static storeName` gives one instance with a name to all aggregates of a class. It replaces `defaultStore`:
