@@ -90,7 +90,7 @@ describe('Upcasters', () => {
         await globalStore().append('BrokenAggregateRoot', aggregateUlid, 0, [stored]);
 
         const error = await BrokenAggregateRoot.load(aggregateUlid).catch((caught) => caught);
-        expect(error.message).toBe(`durable-events: an upcaster of BrokenEvent failed for event ${stored.eventUlid}.`);
+        expect(error.message).toBe(`durable-events: the upcaster from version 1 to 2 of BrokenEvent failed for event ${stored.eventUlid}.`);
         expect(error.cause.message).toBe('The stored event has no email.');
     });
 
@@ -136,7 +136,7 @@ describe('Former names', () => {
 
         const listUlid = ulid();
         await globalStore().append('TodoListAggregateRoot', listUlid, 0, [storedEvent(1, 'TaskAdded', { name: 'One' }, 3)]);
-        await expect(SpecialTaskListAggregateRoot.load(listUlid)).rejects.toThrow('is a TodoListAggregateRoot, not a SpecialTaskListAggregateRoot');
+        await expect(SpecialTaskListAggregateRoot.load(listUlid)).rejects.toThrow('belongs to TodoListAggregateRoot, not to SpecialTaskListAggregateRoot');
     });
 
     it('must be an array for an aggregate class', async () => {

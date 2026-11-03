@@ -1,25 +1,29 @@
 import { waitUntil } from 'cloudflare:workers';
-import { checkFormerNames, config, defaultStoreName, eventClass, eventName, eventStore } from './config.js';
-import { ConcurrencyError, ConsumerError } from './errors.js';
-import { payloadOf, rebuild, schemaVersion, seal } from './events.js';
+import { checkFormerNames, config, defaultStoreName, eventClass, eventName } from './config.js';
+import { deliver, redeliverAggregate } from './delivery.js';
+import { ConcurrencyError, ConsumerError, DurableEventsError } from './errors.js';
+import { checkPayloadSize, makeEvent, payloadOf, rebuild, schemaVersion } from './events.js';
+import { callStore } from './store.js';
 import { isUlid, ulid } from './ulid.js';
 
-// Cloudflare allows 2 MB for one SQLite row. Local workerd does not apply this
-// limit, thus the library checks it. The rest of the row needs some room.
-// (The runtime itself stops an RPC call of more than 32 MiB, before the call.)
-const MAX_PAYLOAD_BYTES = 1_900_000;
+// Members of the library. A field of an aggregate with one of these names hides the member.
+const RESERVED = ['ulid', 'version', 'unsavedEvents', 'recordThat', 'save'];
 
-const encoder = new TextEncoder();
+// The event objects that recordThat() got. You can record each event object only one time.
+const recorded = new WeakSet();
 
 /**
- * Base class for aggregates. Make an aggregate only with load().
+ * Base class for aggregates. Make an aggregate only with load() or start().
  */
 export class AggregateRoot {
     /**
-     * The event store, if the code does not name one with store().
+     * The event store, if the code does not name one with store() or storeName.
      * 'global': one event store for all aggregates. 'per-aggregate': one event store for each aggregate.
      */
     static defaultStore = 'global';
+
+    /** The name of one event store instance for all aggregates of this class. It replaces defaultStore. */
+    static storeName = undefined;
 
     /** Name of the Durable Object binding. The default comes from configure(). */
     static binding = undefined;
@@ -29,17 +33,68 @@ export class AggregateRoot {
 
     #ulid = null;
     #storeName = null;
+    #token = null;
     #version = 0;
     #storedVersion = 0;
     #newEvents = [];
     #saving = false;
     #applying = false;
+    #broken = null;
+    #fromHistory = false;
 
     /**
      * Loads all events of an aggregate from its default event store, and calls applyEvents() for each event.
+     * For an unknown ULID, it returns an empty aggregate.
      */
     static load(aggregateUlid) {
         return AggregateRoot.#load(this, aggregateUlid, null);
+    }
+
+    /**
+     * Returns a new, empty aggregate, without a call to the event store. If the ULID has events already,
+     * save() throws a ConcurrencyError.
+     */
+    static start(aggregateUlid = ulid()) {
+        return AggregateRoot.#make(this, aggregateUlid, null);
+    }
+
+    /**
+     * For tests: returns an aggregate with the given events applied, without the event store.
+     * The aggregate cannot save. Use unsavedEvents to see what a command records.
+     */
+    static fromHistory(aggregateUlid, events) {
+        const aggregate = AggregateRoot.#make(this, aggregateUlid, null);
+
+        if (!Array.isArray(events)) {
+            throw usage('fromHistory() needs an array of event objects.');
+        }
+
+        aggregate.#fromHistory = true;
+
+        for (const event of events) {
+            aggregate.#record(event, false);
+        }
+
+        aggregate.#newEvents = [];
+        aggregate.#storedVersion = aggregate.#version;
+
+        return aggregate;
+    }
+
+    /**
+     * Erases the payloads of all events of an aggregate, and calls forget() of each consumer.
+     * After this, load() and save() of the aggregate throw an error. Returns the number of erased events.
+     */
+    static forget(aggregateUlid) {
+        return AggregateRoot.#forget(this, aggregateUlid, null);
+    }
+
+    /**
+     * Delivers the events of an aggregate that not all consumers got, for example after a consumer error.
+     * Returns the number of delivered events.
+     */
+    static redeliver(aggregateUlid) {
+        return AggregateRoot.#redeliver(this, aggregateUlid, null);
     }
 
     /**
@@ -47,45 +102,114 @@ export class AggregateRoot {
      * Use the same name for an aggregate each time.
      */
     static store(name) {
+        checkClass(this);
+
         if (typeof name !== 'string' || name === '') {
-            throw new Error('durable-events: store() needs a name that is a string and not empty.');
+            throw usage('store() needs a name that is a string and not empty.');
         }
 
-        return {
+        return Object.freeze({
             load: (aggregateUlid) => AggregateRoot.#load(this, aggregateUlid, name),
-        };
+            start: (aggregateUlid = ulid()) => AggregateRoot.#make(this, aggregateUlid, name),
+            forget: (aggregateUlid) => AggregateRoot.#forget(this, aggregateUlid, name),
+            redeliver: (aggregateUlid) => AggregateRoot.#redeliver(this, aggregateUlid, name),
+        });
     }
 
     // A static private method works only on AggregateRoot itself, thus the class is a parameter.
-    static async #load(AggregateClass, aggregateUlid, name) {
+    static #make(AggregateClass, aggregateUlid, name) {
+        checkClass(AggregateClass);
+
         if (!isUlid(aggregateUlid)) {
-            throw new Error(`durable-events: "${aggregateUlid}" is not a valid ULID.`);
+            throw new DurableEventsError('INVALID_ULID', `durable-events: "${aggregateUlid}" is not a valid ULID.`);
         }
 
         const aggregate = new AggregateClass();
+        const reserved = RESERVED.find((member) => Object.hasOwn(aggregate, member));
+
+        if (reserved !== undefined) {
+            throw usage(`${AggregateClass.name} has its own "${reserved}". The library uses this name. Give the field another name.`);
+        }
+
         aggregate.#ulid = aggregateUlid;
         aggregate.#storeName = name ?? defaultStoreName(AggregateClass, aggregateUlid);
 
-        const store = eventStore(AggregateClass, aggregate.#storeName);
+        // The delivery lease of the aggregate belongs to this token. A second save() of this object,
+        // for example after a lost response, gets the lease again.
+        aggregate.#token = ulid();
+
+        return aggregate;
+    }
+
+    static async #load(AggregateClass, aggregateUlid, name) {
+        const aggregate = AggregateRoot.#make(AggregateClass, aggregateUlid, name);
         const formerNames = checkFormerNames(AggregateClass);
+        const locator = aggregate.#locator();
         let page;
 
         // The event store sends the events in pages, because one RPC result can have a maximum of 32 MiB.
         do {
-            page = await store.load(aggregateUlid, aggregate.#version);
+            page = await callStore(locator, 'load', aggregateUlid, aggregate.#version);
+
+            if (page.forgotten) {
+                throw forgotten(AggregateClass.name, aggregateUlid);
+            }
 
             for (const row of page.rows) {
                 if (row.aggregate_type !== AggregateClass.name && !formerNames.includes(row.aggregate_type)) {
-                    throw new Error(`durable-events: ${aggregateUlid} is a ${row.aggregate_type}, not a ${AggregateClass.name}.`);
+                    throw new DurableEventsError(
+                        'AGGREGATE_TYPE_MISMATCH',
+                        `durable-events: ${aggregateUlid} belongs to ${row.aggregate_type}, not to ${AggregateClass.name}.`,
+                    );
                 }
 
-                aggregate.#apply(rebuild(await eventClass(row.type), row, AggregateClass.name, aggregateUlid));
+                // The event store sends each version one time, in order. A gap means lost rows.
+                if (row.version !== aggregate.#version + 1) {
+                    throw usage(`the stored events of ${aggregateUlid} have a gap: version ${row.version} comes after version ${aggregate.#version}.`);
+                }
+
+                aggregate.#applyStored(rebuild(await eventClass(row.type), row, AggregateClass.name, aggregateUlid));
             }
         } while (!page.complete);
 
         aggregate.#storedVersion = aggregate.#version;
 
         return aggregate;
+    }
+
+    static async #forget(AggregateClass, aggregateUlid, name) {
+        const aggregate = AggregateRoot.#make(AggregateClass, aggregateUlid, name);
+        const types = [AggregateClass.name, ...checkFormerNames(AggregateClass)];
+        const result = await callStore(aggregate.#locator(), 'forget', aggregateUlid, types);
+
+        if (!result.forgotten) {
+            throw new DurableEventsError(
+                'AGGREGATE_TYPE_MISMATCH',
+                `durable-events: ${aggregateUlid} belongs to ${result.aggregateType}, not to ${AggregateClass.name}.`,
+            );
+        }
+
+        const failures = [];
+
+        for (const consumer of config.consumers) {
+            try {
+                await consumer.forget(aggregateUlid, AggregateClass.name);
+            } catch (cause) {
+                failures.push({ consumer: consumer.constructor.name, cause });
+            }
+        }
+
+        if (failures.length > 0) {
+            throw new ConsumerError({ ...failures[0], aggregateUlid, failures });
+        }
+
+        return result.events;
+    }
+
+    static #redeliver(AggregateClass, aggregateUlid, name) {
+        const aggregate = AggregateRoot.#make(AggregateClass, aggregateUlid, name);
+
+        return redeliverAggregate(aggregate.#locator(), AggregateClass.name, aggregateUlid);
     }
 
     get ulid() {
@@ -97,52 +221,48 @@ export class AggregateRoot {
     }
 
     /**
+     * The events that recordThat() added and save() did not store yet.
+     */
+    get unsavedEvents() {
+        return Object.freeze(this.#newEvents.map(({ event }) => event));
+    }
+
+    /**
      * Changes the state for one event. Write this method in your aggregate.
      */
     applyEvents(event) {}
 
     /**
-     * Adds the metadata to the event, applies it, and adds it to the new events.
+     * Adds the metadata to a copy of the event, applies the copy, and adds it to the new events.
+     * The event object of your code does not change.
      */
     recordThat(event) {
         if (this.#ulid === null) {
-            throw new Error('durable-events: make an aggregate with load(), not with new.');
+            throw usage('make an aggregate with load() or start(), not with new.');
         }
 
         if (this.#applying) {
-            throw new Error('durable-events: call recordThat() in a command, not in applyEvents().');
+            throw usage('call recordThat() in a command, not in applyEvents().');
         }
 
-        const type = eventName(event);
-        const payload = JSON.stringify(payloadOf(event));
+        this.#checkState();
 
-        // The event gets its own copies of the payload values. The library freezes them,
-        // and your code can still change its own objects, for example the state of the aggregate.
-        Object.defineProperties(event, Object.getOwnPropertyDescriptors(JSON.parse(payload)));
-
-        seal(event, {
-            eventUlid: ulid(),
-            type,
-            aggregateType: this.constructor.name,
-            aggregateUlid: this.#ulid,
-            version: this.#version + 1,
-            createdAt: new Date().toISOString(),
-        });
-
-        this.#apply(event);
-        this.#newEvents.push({ event, payload, schemaVersion: schemaVersion(event.constructor) });
-
-        return this;
+        return this.#record(event, true);
     }
 
     /**
-     * Stores the new events, then calls each consumer for each new event.
+     * Stores the new events, then gives the events to the consumers.
      */
     async save() {
-        if (this.#saving) {
-            throw new Error('durable-events: save() runs already for this aggregate. Wait for it first.');
+        if (this.#fromHistory) {
+            throw usage('an aggregate from fromHistory() cannot save. Use fromHistory() only in tests.');
         }
 
+        if (this.#saving) {
+            throw usage('save() runs already for this aggregate. Wait for it first.');
+        }
+
+        this.#checkState();
         this.#saving = true;
 
         try {
@@ -166,68 +286,124 @@ export class AggregateRoot {
             return this;
         }
 
-        for (const { event, payload } of newEvents) {
-            const bytes = encoder.encode(payload).length;
-
-            if (bytes > MAX_PAYLOAD_BYTES) {
-                throw new Error(`durable-events: the payload of ${event.meta.type} has ${bytes} bytes. The maximum is ${MAX_PAYLOAD_BYTES}.`);
-            }
-
-            // Makes sure that load() can find the class of each event later.
+        // Makes sure that load() can find the class of each event later. Without a Vite glob, this needs an import.
+        for (const { event } of newEvents) {
             if (await eventClass(event.meta.type) !== event.constructor) {
-                throw new Error(`durable-events: ${event.meta.type} is not the event class from the events folder.`);
+                throw usage(`${event.meta.type} is not the event class from the events folder.`);
             }
         }
 
-        const append = () => eventStore(this.constructor, this.#storeName).append(
+        const locator = this.#locator();
+        const expectedVersion = this.#storedVersion;
+
+        const result = await callStore(
+            locator,
+            'append',
             this.constructor.name,
             this.#ulid,
-            this.#storedVersion,
-            newEvents.map(({ event, payload, schemaVersion }) => ({
+            expectedVersion,
+            newEvents.map(({ event, json, schemaVersion }) => ({
                 eventUlid: event.meta.eventUlid,
                 version: event.meta.version,
                 type: event.meta.type,
                 schemaVersion,
-                payload,
+                payload: json,
                 createdAt: event.meta.createdAt,
             })),
+            { token: this.#token },
         );
 
-        let result;
-
-        try {
-            result = await append();
-        } catch (error) {
-            // For example "Durable Object reset because its code was updated." The events can be stored
-            // already, but append() with the same events is safe to call again.
-            if (!(error.retryable || error.durableObjectReset) || error.overloaded) {
-                throw error;
-            }
-
-            result = await append();
+        if (result.forgotten) {
+            throw forgotten(this.constructor.name, this.#ulid);
         }
 
         if (!result.stored) {
-            throw new ConcurrencyError(
-                `durable-events: ${this.constructor.name} ${this.#ulid} has version ${result.lastVersion} in the event store, `
-                    + `not ${this.#storedVersion}. Load the aggregate again.`,
-            );
+            // A retry after a lost response can find the first events of the batch stored already.
+            const storedEvents = newEvents.slice(0, result.storedCount ?? 0).map(({ event }) => event);
+
+            if (storedEvents.length > 0) {
+                this.#newEvents = this.#newEvents.slice(storedEvents.length);
+                this.#storedVersion = storedEvents.at(-1).meta.version;
+            }
+
+            throw new ConcurrencyError({
+                aggregateType: this.constructor.name,
+                aggregateUlid: this.#ulid,
+                expectedVersion,
+                actualVersion: result.lastVersion,
+                storedEvents,
+            });
         }
 
         this.#newEvents = this.#newEvents.slice(newEvents.length);
         this.#storedVersion = newEvents.at(-1).event.meta.version;
 
-        for (const { event } of newEvents) {
-            for (const consumer of config.consumers) {
-                try {
-                    await consumer.handle(event);
-                } catch (cause) {
-                    throw new ConsumerError(consumer.constructor.name, event, cause);
-                }
-            }
+        // No delivery: another call delivers the events of this aggregate now. It also delivers these events.
+        if (result.delivery) {
+            await deliver({
+                locator,
+                aggregateType: this.constructor.name,
+                aggregateUlid: this.#ulid,
+                token: this.#token,
+                delivered: result.delivery.delivered,
+                events: newEvents.map(({ event }) => event),
+            });
         }
 
         return this;
+    }
+
+    #record(event, remember) {
+        if (event === null || typeof event !== 'object') {
+            throw usage('recordThat() needs an event object.');
+        }
+
+        const type = eventName(event);
+
+        if (recorded.has(event)) {
+            throw usage(`this ${type} object is recorded already. Make a new event object for each recordThat().`);
+        }
+
+        const { payload, json } = payloadOf(event, type);
+        checkPayloadSize(type, json);
+
+        // Apply what the event store keeps: the aggregate and the consumers get a copy of the payload,
+        // and load() gives the same values later.
+        const copy = makeEvent(Object.getPrototypeOf(event), payload, {
+            eventUlid: ulid(),
+            type,
+            aggregateType: this.constructor.name,
+            aggregateUlid: this.#ulid,
+            version: this.#version + 1,
+            createdAt: new Date().toISOString(),
+        });
+
+        try {
+            this.#apply(copy);
+        } catch (error) {
+            // The state can have a part of the change, and load() does not make such a state.
+            this.#broken = error;
+            throw error;
+        }
+
+        if (remember) {
+            recorded.add(event);
+        }
+
+        this.#newEvents.push({ event: copy, json, schemaVersion: schemaVersion(copy.constructor) });
+
+        return this;
+    }
+
+    #applyStored(event) {
+        try {
+            this.#apply(event);
+        } catch (cause) {
+            throw usage(
+                `${this.constructor.name}.applyEvents() failed for event ${event.meta.eventUlid} (${event.meta.type}, version ${event.meta.version}).`,
+                { cause },
+            );
+        }
     }
 
     #apply(event) {
@@ -241,9 +417,51 @@ export class AggregateRoot {
         }
 
         if (typeof result?.then === 'function') {
-            throw new Error(`durable-events: ${this.constructor.name}.applyEvents() must be sync.`);
+            // The promise is not used. Without a handler, its rejection would be unhandled.
+            Promise.resolve(result).catch(() => {});
+            throw usage(`${this.constructor.name}.applyEvents() must be sync.`);
         }
 
         this.#version = event.meta.version;
     }
+
+    #checkState() {
+        if (this.#broken) {
+            throw usage(
+                `applyEvents() of ${this.constructor.name} failed, thus the state of this object is not correct. Load the aggregate again.`,
+                { cause: this.#broken },
+            );
+        }
+    }
+
+    #locator() {
+        return { binding: this.constructor.binding ?? config.binding, name: this.#storeName };
+    }
+}
+
+function checkClass(AggregateClass) {
+    if (typeof AggregateClass !== 'function' || !(AggregateClass.prototype instanceof AggregateRoot)) {
+        throw usage(
+            'call this method on your aggregate class, for example UserAggregateRoot.load(ulid). '
+                + 'A method that you give to map() loses its class: write (ulid) => UserAggregateRoot.load(ulid).',
+        );
+    }
+
+    if (AggregateClass.name === '' || AggregateClass.name === 'default') {
+        throw usage('an aggregate class needs a name, because the name is the aggregate type in the event store. '
+            + 'Write, for example, export default class UserAggregateRoot extends AggregateRoot.');
+    }
+
+    // Version 0.1 had the field "static store". In version 0.2, store() is a method, and the field hides it.
+    if (typeof AggregateClass.store !== 'function') {
+        throw usage(`${AggregateClass.name}.store is not the store() method. Version 0.2 renamed "static store" to "static defaultStore".`);
+    }
+}
+
+function forgotten(aggregateType, aggregateUlid) {
+    return new DurableEventsError('AGGREGATE_FORGOTTEN', `durable-events: ${aggregateType} ${aggregateUlid} is forgotten.`);
+}
+
+function usage(message, options) {
+    return new DurableEventsError('USAGE', `durable-events: ${message}`, options);
 }

@@ -1,5 +1,5 @@
-import { env } from 'cloudflare:workers';
 import { EventConsumer } from './event-consumer.js';
+import { DurableEventsError } from './errors.js';
 import { ownList } from './events.js';
 
 export const config = {
@@ -7,31 +7,71 @@ export const config = {
     events: null, // Map of event name to class (a Vite glob object)
     loadEvent: null, // Function that returns the module of an event (a template string import)
     consumers: [],
+    locationHint: undefined,
+    jurisdiction: undefined,
 };
+
+const OPTIONS = ['events', 'consumers', 'binding', 'locationHint', 'jurisdiction'];
 
 const loadedEvents = new Map();
 
 const GLOB_HINT = " For a Vite glob, use import.meta.glob('./folder/*.js', { eager: true, import: 'default' }).";
 
 /**
- * Gives the event classes and the consumers to the library.
+ * Gives the event classes, the consumers, and the event store options to the library.
+ * A second call replaces all options of the first call.
  */
-export function configure({ events, consumers = [], binding = 'EVENT_STORE' } = {}) {
+export function configure(options = {}) {
+    if (options === null || typeof options !== 'object') {
+        throw usage('configure() needs an object with the options.');
+    }
+
+    // A typo in an option name must not turn off a part of the library without an error.
+    const unknown = Object.keys(options).find((key) => !OPTIONS.includes(key));
+
+    if (unknown !== undefined) {
+        throw usage(`configure() has no option "${unknown}". The options are ${OPTIONS.join(', ')}.`);
+    }
+
+    const { events, consumers = [], binding = 'EVENT_STORE', locationHint, jurisdiction } = options;
+
     // A minifier that changes class names also changes this name. The class
     // names are the event names in the event store, thus stop now.
     if (EventConsumer.name !== 'EventConsumer') {
-        throw new Error(
-            'durable-events: the build tool changed the class names. The library needs the real class names, '
+        throw usage(
+            'the build tool changed the class names. The library needs the real class names, '
                 + 'because they are the event names in the event store. In wrangler, do not set "keep_names": false. '
                 + 'In Vite, set build.rolldownOptions.output.keepNames: true.',
         );
     }
 
     if (typeof events !== 'function' && (events === null || typeof events !== 'object')) {
-        throw new Error('durable-events: configure() needs the "events" option.');
+        throw usage('configure() needs the "events" option.');
+    }
+
+    if (Array.isArray(events)) {
+        throw usage('"events" must be a Vite glob object or a function that imports an event file, not an array.');
+    }
+
+    if (typeof binding !== 'string' || binding === '') {
+        throw usage(
+            typeof binding?.getByName === 'function'
+                ? '"binding" is the name of the Durable Object binding, for example \'EVENT_STORE\', not the binding object.'
+                : '"binding" must be the name of a Durable Object binding.',
+        );
+    }
+
+    for (const [name, value, example] of [['locationHint', locationHint, 'weur'], ['jurisdiction', jurisdiction, 'eu']]) {
+        if (value !== undefined && (typeof value !== 'string' || value === '')) {
+            throw usage(`"${name}" must be a string, for example '${example}'.`);
+        }
     }
 
     const eventClasses = typeof events === 'function' ? null : eventMap(events);
+
+    if (consumers === null || typeof consumers !== 'object') {
+        throw usage('"consumers" must be an array of classes or a Vite glob object.');
+    }
 
     // The keys are the file paths of a Vite glob, or the positions in an array. The error names them.
     const keys = Array.isArray(consumers) ? [...consumers.keys()] : Object.keys(consumers).sort();
@@ -39,9 +79,7 @@ export function configure({ events, consumers = [], binding = 'EVENT_STORE' } = 
 
     for (const [index, Consumer] of consumerClasses.entries()) {
         if (!(Consumer?.prototype instanceof EventConsumer)) {
-            throw new Error(
-                `durable-events: ${Consumer?.name ?? `the consumer ${keys[index]}`} must be a class that extends EventConsumer.${GLOB_HINT}`,
-            );
+            throw usage(`${Consumer?.name ?? `the consumer ${keys[index]}`} must be a class that extends EventConsumer.${GLOB_HINT}`);
         }
     }
 
@@ -50,6 +88,8 @@ export function configure({ events, consumers = [], binding = 'EVENT_STORE' } = 
     config.loadEvent = eventClasses ? null : events;
     config.consumers = consumerClasses.map((Consumer) => new Consumer());
     config.binding = binding;
+    config.locationHint = locationHint;
+    config.jurisdiction = jurisdiction;
     loadedEvents.clear();
 }
 
@@ -57,14 +97,16 @@ export function configure({ events, consumers = [], binding = 'EVENT_STORE' } = 
  * Returns the stored name of an event, and checks its class, if possible without I/O.
  */
 export function eventName(event) {
-    const name = event.constructor.name;
+    // The class from the prototype: an own "constructor" property cannot hide it.
+    const EventClass = Object.getPrototypeOf(event)?.constructor;
+    const name = typeof EventClass === 'function' ? EventClass.name : String(EventClass);
 
-    if (config.events && config.events.get(name) !== event.constructor) {
-        throw new Error(`durable-events: ${name} is not an event class from the events folder.`);
+    if (config.events && config.events.get(name) !== EventClass) {
+        throw usage(`${name} is not an event class from the events folder.`);
     }
 
     if (!config.events && !config.loadEvent) {
-        throw new Error('durable-events: call configure() before you use an aggregate.');
+        throw usage('call configure() before you use an aggregate.');
     }
 
     return name;
@@ -76,14 +118,14 @@ export function eventName(event) {
 export async function eventClass(name) {
     if (config.events) {
         if (!config.events.has(name)) {
-            throw new Error(`durable-events: there is no event class ${name} in the events folder.`);
+            throw new DurableEventsError('UNKNOWN_EVENT', `durable-events: there is no event class ${name} in the events folder.`);
         }
 
         return config.events.get(name);
     }
 
     if (!config.loadEvent) {
-        throw new Error('durable-events: call configure() before you use an aggregate.');
+        throw usage('call configure() before you use an aggregate.');
     }
 
     if (!loadedEvents.has(name)) {
@@ -92,11 +134,17 @@ export async function eventClass(name) {
         try {
             module = await config.loadEvent(name);
         } catch (cause) {
-            throw new Error(`durable-events: there is no event class ${name} in the events folder.`, { cause });
+            throw new DurableEventsError('UNKNOWN_EVENT', `durable-events: there is no event class ${name} in the events folder.`, { cause });
         }
 
-        checkEventClass(module?.default, name, name);
-        loadedEvents.set(name, module.default);
+        // After a rename, a file with the former name can re-export the renamed class:
+        // export { default } from './NewName.js';
+        const EventClass = module?.default;
+        const formerNames = typeof EventClass === 'function' ? ownList(EventClass, 'formerNames') : [];
+        const renamed = EventClass?.name !== name && Array.isArray(formerNames) && formerNames.includes(name);
+
+        checkEventClass(EventClass, renamed ? EventClass.name : name, name);
+        loadedEvents.set(name, EventClass);
     }
 
     return loadedEvents.get(name);
@@ -106,28 +154,24 @@ export async function eventClass(name) {
  * Returns the name of the event store instance, if the code does not give one with store().
  */
 export function defaultStoreName(aggregateClass, aggregateUlid) {
+    const { storeName } = aggregateClass;
+
+    if (storeName !== undefined) {
+        if (typeof storeName !== 'string' || storeName === '') {
+            throw usage(`${aggregateClass.name}.storeName must be a string that is not empty.`);
+        }
+
+        return storeName;
+    }
+
     switch (aggregateClass.defaultStore) {
         case 'global':
             return 'global';
         case 'per-aggregate':
             return aggregateUlid;
         default:
-            throw new Error(`durable-events: ${aggregateClass.name}.defaultStore must be 'global' or 'per-aggregate'.`);
+            throw usage(`${aggregateClass.name}.defaultStore must be 'global' or 'per-aggregate'.`);
     }
-}
-
-/**
- * Returns the Durable Object stub of an event store instance.
- */
-export function eventStore(aggregateClass, name) {
-    const bindingName = aggregateClass.binding ?? config.binding;
-    const namespace = env[bindingName];
-
-    if (!namespace) {
-        throw new Error(`durable-events: there is no Durable Object binding ${bindingName}. Add it to the Wrangler configuration.`);
-    }
-
-    return namespace.getByName(name);
 }
 
 /**
@@ -135,9 +179,17 @@ export function eventStore(aggregateClass, name) {
  */
 function eventMap(events) {
     const map = new Map();
+    const paths = new Map();
 
     for (const [path, eventClass] of Object.entries(events)) {
         const name = path.split('/').pop().replace(/\.[^.]+$/, '');
+
+        // For example two files with the same name in two subfolders.
+        if (paths.has(name)) {
+            throw usage(`${paths.get(name)} and ${path} give the same event name ${name}. Each event name must be unique.`);
+        }
+
+        paths.set(name, path);
         checkEventClass(eventClass, name, path, GLOB_HINT);
         map.set(name, eventClass);
     }
@@ -145,8 +197,12 @@ function eventMap(events) {
     // A stored event with a former name loads as the renamed class.
     for (const eventClass of [...map.values()]) {
         for (const formerName of ownList(eventClass, 'formerNames')) {
+            if (formerName === eventClass.name) {
+                throw usage(`${eventClass.name}.formerNames has the current name of the class. Give only the earlier names.`);
+            }
+
             if (map.has(formerName)) {
-                throw new Error(`durable-events: ${eventClass.name}.formerNames has ${formerName}, but another event uses this name.`);
+                throw usage(`${eventClass.name}.formerNames has ${formerName}, but another event uses this name.`);
             }
 
             map.set(formerName, eventClass);
@@ -157,14 +213,15 @@ function eventMap(events) {
 }
 
 function checkEventClass(eventClass, name, file, hint = '') {
-    if (typeof eventClass !== 'function' || eventClass.name !== name) {
-        throw new Error(`durable-events: the file of ${file} must have one class, named ${name}, as its default export.${hint}`);
+    // An arrow function has no prototype, thus it is not a class.
+    if (typeof eventClass !== 'function' || typeof eventClass.prototype !== 'object' || eventClass.name !== name) {
+        throw usage(`the file of ${file} must have one class, named ${name}, as its default export.${hint}`);
     }
 
     const upcasters = ownList(eventClass, 'upcasters');
 
     if (!Array.isArray(upcasters) || !upcasters.every((upcaster) => typeof upcaster === 'function')) {
-        throw new Error(`durable-events: ${name}.upcasters must be an array of functions.`);
+        throw usage(`${name}.upcasters must be an array of functions.`);
     }
 
     checkFormerNames(eventClass);
@@ -177,8 +234,12 @@ export function checkFormerNames(someClass) {
     const formerNames = ownList(someClass, 'formerNames');
 
     if (!Array.isArray(formerNames) || !formerNames.every((formerName) => typeof formerName === 'string' && formerName !== '')) {
-        throw new Error(`durable-events: ${someClass.name}.formerNames must be an array of class names.`);
+        throw usage(`${someClass.name}.formerNames must be an array of class names.`);
     }
 
     return formerNames;
+}
+
+function usage(message) {
+    return new DurableEventsError('USAGE', `durable-events: ${message}`);
 }
