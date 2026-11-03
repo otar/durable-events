@@ -14,6 +14,12 @@ export function payloadOf(event) {
         throw new Error(`durable-events: ${event.constructor.name} is not extensible. Do not freeze or seal events: the library freezes them.`);
     }
 
+    const readOnly = Object.keys(event).find((key) => !Object.getOwnPropertyDescriptor(event, key).configurable);
+
+    if (readOnly !== undefined) {
+        throw new Error(`durable-events: ${event.constructor.name}.${readOnly} is read-only. Use normal properties: the library freezes events.`);
+    }
+
     const payload = { ...event };
     checkJson(payload, event.constructor.name);
 

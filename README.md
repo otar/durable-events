@@ -88,7 +88,7 @@ export default class UserMarkedActive {}
 
 Use only JSON values in a payload: strings, finite numbers, booleans, `null`, arrays, and plain objects. `undefined` is not a JSON value. The library adds a read-only `event.meta`: `eventUlid`, `type`, `aggregateType`, `aggregateUlid`, `version`, and `createdAt`.
 
-`recordThat()` gives the event its own copies of the payload values, and then freezes the event. Thus a consumer cannot change an event, and your own objects stay unchanged. Do not freeze or seal an event yourself.
+`recordThat()` gives the event its own copies of the payload values, and then freezes the event. Thus a consumer cannot change an event, and your own objects stay unchanged. Do not freeze or seal an event yourself, and do not make its properties read-only.
 
 ## Change an event
 
@@ -181,7 +181,7 @@ Members of an aggregate:
 
 | Member | Description |
 |---|---|
-| `static load(ulid)` | Loads all events and calls `applyEvents()` for each event. For an unknown ULID, it returns an empty aggregate. If the ULID belongs to another aggregate class, it throws an error. |
+| `static load(ulid)` | Loads all events and calls `applyEvents()` for each event. For an unknown ULID, it returns an empty aggregate. If the event store instance has events of another aggregate class with this ULID, it throws an error. |
 | `static store(name).load(ulid)` | The same, from the event store instance with this name (see [Event store instances](#event-store-instances)). |
 | `recordThat(event)` | Applies the event and adds it to the new events. Call it in a command, not in `applyEvents()`. |
 | `save()` | Stores the new events, then runs the consumers. |
@@ -327,7 +327,7 @@ CAUTION: Select the instance of each aggregate before production. The library do
 
 After a `ConsumerError`, do not run the command again. Log `error.event.meta.eventUlid`. The later consumers do not get this event, and no consumer gets the later events of this `save()`.
 
-For another error from `save()`, for example a lost connection to the event store, the events can be stored or not. Call `save()` again on the same object, before you record more events. It does not store the events two times.
+For another error from `save()`, for example a lost connection to the event store, the events can be stored or not. Call `save()` again on the same object. It does not store the events two times.
 
 If the Worker does not start and the error says that "the build tool changed the class names", set `keepNames` (Vite) or remove `"keep_names": false` (wrangler). A second message about a missing `EventStore` export comes from the same cause.
 

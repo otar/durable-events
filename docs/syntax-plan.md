@@ -760,7 +760,7 @@ The library exports this class (`src/event-store.js`). Your Worker entry exports
 - `load(aggregateUlid, afterVersion = 0)` returns `{ rows, complete }`: one page of the rows after `afterVersion`, in version order, of 16 MiB or less. If `complete` is `false`, the caller asks for the next page. If the table does not exist, it returns no rows and stores nothing.
 - `append(aggregateType, aggregateUlid, expectedVersion, events)` makes the table on the first call. Then, in one `transactionSync()`, it compares the last stored version with `expectedVersion` and inserts the events. It returns `{ stored, lastVersion }`.
 
-A retry after a lost response is safe. If the last event of the batch is stored already at its position, `append()` returns `{ stored: true }` and inserts nothing. A batch always starts after the expected version, thus all of its events are stored. If the batch has more events than the stored one, `append()` returns `{ stored: false }`.
+A retry after a lost response is safe. The first part of the batch, or all of it, can be stored already. A batch always starts after the expected version. If the stored event at the end of that part is the same event, `append()` inserts only the rest of the batch and returns `{ stored: true }`. Thus a `save()` that failed after the store call, and a later `save()` with more events, store each event one time. If the stored event is a different event, `append()` returns `{ stored: false }`.
 
 Tested results (wrangler 4.156.1, local workerd, compatibility dates 2026-04-01, 2026-10-01 and 2026-11-01):
 

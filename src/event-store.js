@@ -69,23 +69,26 @@ export class EventStore extends DurableObject {
                 .exec('SELECT COALESCE(MAX(version), 0) AS last FROM events WHERE aggregate_ulid = ?', aggregateUlid)
                 .one();
 
-            if (last !== expectedVersion) {
-                // A retry after a lost response: the events are stored already. The batch starts at
-                // expectedVersion + 1, thus if its last event is stored, all of its events are stored.
-                // A batch that has more events than the stored one gets { stored: false }.
-                const stored = sql
-                    .exec('SELECT event_ulid FROM events WHERE aggregate_ulid = ? AND version = ?', aggregateUlid, expectedVersion + events.length)
-                    .toArray()[0];
+            let newEvents = events;
 
-                if (stored?.event_ulid === events.at(-1).eventUlid) {
-                    return { stored: true, lastVersion: expectedVersion + events.length };
+            if (last !== expectedVersion) {
+                // A retry after a lost response: the first part of the batch, or all of it, can be stored already.
+                // The batch starts at expectedVersion + 1. If the stored event at the end of that part is the same
+                // event, the part is stored, and only the rest of the batch is new.
+                const count = Math.min(last - expectedVersion, events.length);
+                const stored = count > 0
+                    ? sql.exec('SELECT event_ulid FROM events WHERE aggregate_ulid = ? AND version = ?', aggregateUlid, expectedVersion + count).toArray()[0]
+                    : undefined;
+
+                if (!stored || stored.event_ulid !== events[count - 1].eventUlid) {
+                    // A version conflict is a normal result, not an error.
+                    return { stored: false, lastVersion: last };
                 }
 
-                // A version conflict is a normal result, not an error.
-                return { stored: false, lastVersion: last };
+                newEvents = events.slice(count);
             }
 
-            for (const event of events) {
+            for (const event of newEvents) {
                 sql.exec(
                     'INSERT INTO events (event_ulid, aggregate_type, aggregate_ulid, version, type, schema_version, payload, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
                     event.eventUlid,
@@ -100,7 +103,7 @@ export class EventStore extends DurableObject {
                 );
             }
 
-            return { stored: true, lastVersion: last + events.length };
+            return { stored: true, lastVersion: expectedVersion + events.length };
         });
     }
 
