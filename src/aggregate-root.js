@@ -310,7 +310,8 @@ export class AggregateRoot {
                 payload: json,
                 createdAt: event.meta.createdAt,
             })),
-            { token: this.#token },
+            // Without consumers there is nothing to deliver, thus no lease and no delivery call.
+            config.consumers.length > 0 ? { token: this.#token } : undefined,
         );
 
         if (result.forgotten) {

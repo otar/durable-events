@@ -16,14 +16,14 @@ const EVENTS_TABLE = `
 `;
 
 // One row for each aggregate that has events that not all consumers got, or a delivery that runs.
-// Without a row, all events of the aggregate are delivered.
+// Without a row, all events of the aggregate are delivered. WITHOUT ROWID: a row write is one write, without a second index.
 const DELIVERIES_TABLE = `
     CREATE TABLE IF NOT EXISTS deliveries (
         aggregate_ulid TEXT    PRIMARY KEY,
         delivered      INTEGER NOT NULL,
         lease          TEXT,
         lease_until    INTEGER NOT NULL DEFAULT 0
-    )
+    ) WITHOUT ROWID
 `;
 
 // The aggregates that forget() erased.
@@ -31,7 +31,7 @@ const FORGOTTEN_TABLE = `
     CREATE TABLE IF NOT EXISTS forgotten (
         aggregate_ulid TEXT PRIMARY KEY,
         forgotten_at   TEXT NOT NULL
-    )
+    ) WITHOUT ROWID
 `;
 
 const COLUMNS = 'event_ulid, aggregate_type, version, type, schema_version, payload, created_at';
