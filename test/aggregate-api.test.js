@@ -488,3 +488,32 @@ describe('save() without a Vite glob', () => {
         expect((await env.EVENT_STORE.getByName('global').load(userUlid)).rows).toEqual([]);
     });
 });
+
+describe('save() without a Vite glob, for a class that the events function cannot import', () => {
+    it('throws USAGE, because the error is in the code and not in the stored data', async () => {
+        configure({ events: (name) => import(`./fixtures/events/${name}.js`) });
+
+        class Unlisted {}
+
+        const user = UserAggregateRoot.start();
+        user.recordThat(new Unlisted());
+
+        const error = await caught(() => user.save(), 'USAGE');
+        expect(error.message).toContain('Unlisted is not an event class from the events folder');
+        expect(error.cause.code).toBe('UNKNOWN_EVENT');
+    });
+});
+
+describe('recordThat() with an object without a class', () => {
+    it('throws USAGE, and the aggregate stays usable', async () => {
+        const user = UserAggregateRoot.start();
+
+        const error = await caught(() => user.recordThat(Object.create(null)), 'USAGE');
+        expect(error.message).toContain('recordThat() needs an object of an event class');
+        expect(user.version).toBe(0);
+        expect(user.unsavedEvents).toEqual([]);
+
+        await user.create('otar@example.com', 'hash').save();
+        expect((await UserAggregateRoot.load(user.ulid)).version).toBe(1);
+    });
+});

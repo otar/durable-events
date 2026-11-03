@@ -1,6 +1,6 @@
 import { env } from 'cloudflare:workers';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { ConcurrencyError, ConsumerError, EventConsumer, configure, redeliver, ulid } from '../src/index.js';
+import { ConcurrencyError, ConsumerError, DurableEventsError, EventConsumer, configure, redeliver, ulid } from '../src/index.js';
 import NoteAggregateRoot from './fixtures/aggregates/NoteAggregateRoot.js';
 import UserAggregateRoot from './fixtures/aggregates/UserAggregateRoot.js';
 import UserCreated from './fixtures/events/UserCreated.js';
@@ -160,6 +160,195 @@ describe('Deployment', () => {
         await user.create('otar@example.com', 'hash').markActive().save();
         expect(seen).toEqual(['Projection UserCreated@1', 'Projection UserMarkedActive@2']);
         expect((await deliveryRows('global')).filter((row) => row.aggregate_ulid === user.ulid)).toEqual([]);
+    });
+
+    it('delivers a batch that the first try stored without a token', async () => {
+        let tries = 0;
+
+        // Try 1 reaches an event store that still runs version 0.2: it stores the batch without a token, and then
+        // the Durable Object resets for the code update. Try 2 reaches the event store of version 0.3.
+        env.FLAKY_STORE = {
+            getByName(name) {
+                const stub = env.EVENT_STORE.getByName(name);
+
+                return {
+                    ack: (...args) => stub.ack(...args),
+                    async append(aggregateType, aggregateUlid, expectedVersion, batch, options) {
+                        tries++;
+
+                        if (tries === 1) {
+                            await stub.append(aggregateType, aggregateUlid, expectedVersion, batch);
+                            throw Object.assign(new Error('Durable Object reset because its code was updated.'), { durableObjectReset: true });
+                        }
+
+                        return stub.append(aggregateType, aggregateUlid, expectedVersion, batch, options);
+                    },
+                };
+            },
+        };
+
+        await FlakyUserAggregateRoot.start().create('otar@example.com', 'hash').save();
+        expect(tries).toBe(2);
+        expect(seen).toEqual(['Projection UserCreated@1']);
+    });
+});
+
+describe('redeliver()', () => {
+    it('gives a rejected promise for a ULID that is not valid, not a sync error', async () => {
+        const result = UserAggregateRoot.redeliver('not-a-ulid');
+        expect(typeof result.then).toBe('function');
+        await expect(result).rejects.toMatchObject({ code: 'INVALID_ULID' });
+        await expect(UserAggregateRoot.store('tenant-1').redeliver('not-a-ulid')).rejects.toMatchObject({ code: 'INVALID_ULID' });
+    });
+
+    it('checks the limit before it calls the event store', async () => {
+        for (const limit of [0, -1, 1.5, '5']) {
+            const error = await redeliver({ store: `limit-${ulid()}`, limit }).catch((caught) => caught);
+            expect(error).toBeInstanceOf(DurableEventsError);
+            expect(error.code).toBe('USAGE');
+        }
+    });
+
+    it('needs consumers, and keeps the events to deliver without them', async () => {
+        const store = `no-consumers-${ulid()}`;
+        const userUlid = ulid();
+        await env.EVENT_STORE.getByName(store).append('UserAggregateRoot', userUlid, 0, [
+            storedEvent(1, 'UserCreated', { email: 'otar@example.com', passwordHash: 'hash' }),
+        ], { token: 'stopped' });
+        await expireLeases(store);
+
+        configure({ events });
+        await expect(redeliver({ store })).rejects.toMatchObject({ code: 'USAGE' });
+        await expect(UserAggregateRoot.store(store).redeliver(userUlid)).rejects.toMatchObject({ code: 'USAGE' });
+        expect(await deliveryRows(store)).toHaveLength(1);
+
+        configure({ events, consumers: [Projection] });
+        expect(await UserAggregateRoot.store(store).redeliver(userUlid)).toBe(1);
+        expect(seen).toEqual(['Projection UserCreated@1']);
+    });
+
+    it('of a class checks the aggregate type, and frees the lease after the error', async () => {
+        const store = `type-check-${ulid()}`;
+        const noteUlid = ulid();
+        await env.EVENT_STORE.getByName(store).append('NoteAggregateRoot', noteUlid, 0, [
+            storedEvent(1, 'NoteAdded', { text: 'One', tags: [] }),
+        ], { token: 'stopped' });
+        await expireLeases(store);
+
+        const error = await UserAggregateRoot.store(store).redeliver(noteUlid).catch((caught) => caught);
+        expect(error.code).toBe('AGGREGATE_TYPE_MISMATCH');
+        expect(seen).toEqual([]);
+
+        expect(await NoteAggregateRoot.store(store).redeliver(noteUlid)).toBe(1);
+        expect(seen).toEqual(['Projection NoteAdded@1']);
+    });
+});
+
+describe('forget() during a delivery', () => {
+    it('stops the delivery in this isolate: the later consumers do not get the events', async () => {
+        const log = [];
+
+        class Forgetter extends EventConsumer {
+            async handle(event) {
+                log.push(`Forgetter ${event.meta.type}@${event.meta.version}`);
+
+                if (event instanceof UserCreated) {
+                    await UserAggregateRoot.forget(event.meta.aggregateUlid);
+                }
+            }
+        }
+
+        class ReadModel extends EventConsumer {
+            handle(event) {
+                log.push(`ReadModel ${event.meta.type}@${event.meta.version} ${event.email}`);
+            }
+
+            forget() {
+                log.push('ReadModel forget');
+            }
+        }
+
+        configure({ events, consumers: [Forgetter, ReadModel] });
+        const user = UserAggregateRoot.start();
+        await user.create('secret@example.com', 'hash').markActive().save();
+
+        expect(log).toEqual(['Forgetter UserCreated@1', 'ReadModel forget']);
+        expect((await deliveryRows('global')).filter((row) => row.aggregate_ulid === user.ulid)).toEqual([]);
+        await expect(UserAggregateRoot.load(user.ulid)).rejects.toMatchObject({ code: 'AGGREGATE_FORGOTTEN' });
+    });
+
+    it('waits for a delivery in another request, then calls forget() of the consumers', async () => {
+        const log = [];
+
+        class ReadModel extends EventConsumer {
+            forget() {
+                log.push('forget');
+            }
+        }
+
+        configure({ events, consumers: [ReadModel] });
+        const userUlid = ulid();
+        const store = env.EVENT_STORE.getByName('global');
+
+        // Another request stored the event, and it delivers the event now: it holds the lease.
+        await store.append('UserAggregateRoot', userUlid, 0, [
+            storedEvent(1, 'UserCreated', { email: 'otar@example.com', passwordHash: 'hash' }),
+        ], { token: 'other-request' });
+
+        let done = false;
+        const forgetting = UserAggregateRoot.forget(userUlid).then((count) => {
+            done = true;
+            return count;
+        });
+
+        await scheduler.wait(600);
+        expect(done).toBe(false);
+        expect(log).toEqual([]);
+
+        // The other request ends its delivery round. Its ack() finds the aggregate forgotten.
+        expect(await store.ack(userUlid, 'other-request', 1)).toEqual({ owned: false, rows: [] });
+        expect(await forgetting).toBe(1);
+        expect(log).toEqual(['forget']);
+        expect((await deliveryRows('global')).filter((row) => row.aggregate_ulid === userUlid)).toEqual([]);
+    });
+
+    it('reports a failed forget() of a consumer with no event', async () => {
+        class BrokenEraser extends EventConsumer {
+            forget() {
+                throw new Error('The read model is down.');
+            }
+        }
+
+        configure({ events, consumers: [BrokenEraser, Projection] });
+        const user = UserAggregateRoot.start();
+        await user.create('otar@example.com', 'hash').save();
+
+        const error = await UserAggregateRoot.forget(user.ulid).catch((caught) => caught);
+        expect(error).toBeInstanceOf(ConsumerError);
+        expect(error.event).toBeNull();
+        expect(error.failures[0].event).toBeNull();
+        expect(error.toJSON().failures[0]).toMatchObject({ consumer: 'BrokenEraser', event: null });
+    });
+});
+
+describe('Delivery pages', () => {
+    it('gives a backlog in pages of 100 events', async () => {
+        const batches = [];
+
+        class BatchProjection extends EventConsumer {
+            handleAll(events) {
+                batches.push(events.length);
+            }
+        }
+
+        configure({ events, consumers: [BatchProjection] });
+        const noteUlid = ulid();
+        const backlog = Array.from({ length: 250 }, (value, index) => storedEvent(index + 1, 'NoteAdded', { text: `${index + 1}`, tags: [] }));
+        await env.EVENT_STORE.getByName(noteUlid).append('NoteAggregateRoot', noteUlid, 0, backlog, { token: 'stopped' });
+        await expireLeases(noteUlid);
+
+        expect(await NoteAggregateRoot.redeliver(noteUlid)).toBe(250);
+        expect(batches).toEqual([100, 100, 50]);
     });
 });
 

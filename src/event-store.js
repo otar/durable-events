@@ -42,6 +42,9 @@ const PAGE_BYTES = 16 * 1024 * 1024;
 // A deliverer must report its progress in this time. If it does not, another call can take the delivery.
 const LEASE_MS = 60_000;
 
+// The maximum number of events in one page of a delivery. handleAll() gets one page in one call.
+const DELIVERY_PAGE = 100;
+
 /**
  * The Durable Object that keeps the events. Export it from your Worker entry.
  *
@@ -142,7 +145,7 @@ export class EventStore extends DurableObject {
             const result = { stored: true, lastVersion: expectedVersion + events.length };
 
             if (token !== undefined) {
-                result.delivery = this.#lease(aggregateUlid, token, last);
+                result.delivery = this.#lease(aggregateUlid, token, expectedVersion);
             }
 
             return result;
@@ -166,6 +169,12 @@ export class EventStore extends DurableObject {
 
             // Another call took the lease, or forget() erased the aggregate.
             if (!row || row.lease !== token) {
+                return { owned: false, rows: [] };
+            }
+
+            // forget() keeps the row of an active delivery, so that it can wait for the end of the delivery.
+            if (this.#isForgotten(aggregateUlid)) {
+                sql.exec('DELETE FROM deliveries WHERE aggregate_ulid = ?', aggregateUlid);
                 return { owned: false, rows: [] };
             }
 
@@ -206,6 +215,14 @@ export class EventStore extends DurableObject {
 
             const now = Date.now();
 
+            if (this.#isForgotten(aggregateUlid)) {
+                if (row.lease === null || row.lease_until <= now) {
+                    this.ctx.storage.sql.exec('DELETE FROM deliveries WHERE aggregate_ulid = ?', aggregateUlid);
+                }
+
+                return { claimed: false, rows: [] };
+            }
+
             if (row.lease !== null && row.lease_until > now && row.lease !== token) {
                 return { claimed: false, busy: true, rows: [] };
             }
@@ -230,7 +247,8 @@ export class EventStore extends DurableObject {
             `SELECT d.aggregate_ulid AS aggregateUlid,
                 (SELECT e.aggregate_type FROM events e WHERE e.aggregate_ulid = d.aggregate_ulid ORDER BY e.version DESC LIMIT 1) AS aggregateType
             FROM deliveries d
-            WHERE d.lease IS NULL OR d.lease_until <= ?
+            WHERE (d.lease IS NULL OR d.lease_until <= ?)
+                AND NOT EXISTS (SELECT 1 FROM forgotten f WHERE f.aggregate_ulid = d.aggregate_ulid)
             ORDER BY d.lease_until, d.aggregate_ulid
             LIMIT ?`,
             Date.now(),
@@ -262,6 +280,7 @@ export class EventStore extends DurableObject {
     /**
      * Erases the payloads of all events of an aggregate. The versions stay, thus the aggregate cannot start again.
      * With aggregateTypes, the stored aggregate type must be one of these names.
+     * activeLease is the token of a delivery that runs now. That delivery stops at its next ack().
      */
     forget(aggregateUlid, aggregateTypes = undefined) {
         this.#tables(true);
@@ -277,10 +296,21 @@ export class EventStore extends DurableObject {
             const { count } = sql.exec('SELECT COUNT(*) AS count FROM events WHERE aggregate_ulid = ?', aggregateUlid).one();
             sql.exec("UPDATE events SET payload = '{}' WHERE aggregate_ulid = ?", aggregateUlid);
             sql.exec('INSERT OR IGNORE INTO forgotten (aggregate_ulid, forgotten_at) VALUES (?, ?)', aggregateUlid, new Date().toISOString());
-            sql.exec('DELETE FROM deliveries WHERE aggregate_ulid = ?', aggregateUlid);
 
-            return { forgotten: true, events: count };
+            return { forgotten: true, events: count, activeLease: this.#forgetDelivery(aggregateUlid) };
         });
+    }
+
+    /**
+     * Returns the token of the delivery that runs now for a forgotten aggregate, or null.
+     * forget() calls it until the delivery ends.
+     */
+    activeLease(aggregateUlid) {
+        if (!this.#tables(false)) {
+            return null;
+        }
+
+        return this.ctx.storage.transactionSync(() => this.#forgetDelivery(aggregateUlid));
     }
 
     /**
@@ -302,15 +332,17 @@ export class EventStore extends DurableObject {
     }
 
     // Gives the lease to the token if the lease is free, expired, or the lease of the token already.
-    #lease(aggregateUlid, token, lastBefore) {
+    #lease(aggregateUlid, token, expectedVersion) {
         const sql = this.ctx.storage.sql;
         const row = this.#delivery(aggregateUlid);
         const now = Date.now();
 
         if (!row) {
-            // Without a row, all events before this call are delivered.
-            sql.exec('INSERT INTO deliveries (aggregate_ulid, delivered, lease, lease_until) VALUES (?, ?, ?, ?)', aggregateUlid, lastBefore, token, now + LEASE_MS);
-            return { delivered: lastBefore };
+            // Without a row, the events before the batch are delivered. The batch itself is not: an earlier try
+            // without a token (no consumers, or an event store of version 0.2) can have stored it. If a delivery
+            // got the batch already, the consumers get it again: delivery is at least once.
+            sql.exec('INSERT INTO deliveries (aggregate_ulid, delivered, lease, lease_until) VALUES (?, ?, ?, ?)', aggregateUlid, expectedVersion, token, now + LEASE_MS);
+            return { delivered: expectedVersion };
         }
 
         if (row.lease === null || row.lease_until <= now || row.lease === token) {
@@ -340,12 +372,29 @@ export class EventStore extends DurableObject {
         return this.ctx.storage.sql.exec('SELECT delivered, lease, lease_until FROM deliveries WHERE aggregate_ulid = ?', aggregateUlid).toArray()[0];
     }
 
+    // A forgotten aggregate has nothing to deliver. Removes its delivery row, but keeps the row of a delivery
+    // that runs now, and returns its token: the delivery stops at its next ack().
+    #forgetDelivery(aggregateUlid) {
+        const row = this.#delivery(aggregateUlid);
+
+        if (row && row.lease !== null && row.lease_until > Date.now()) {
+            return row.lease;
+        }
+
+        if (row) {
+            this.ctx.storage.sql.exec('DELETE FROM deliveries WHERE aggregate_ulid = ?', aggregateUlid);
+        }
+
+        return null;
+    }
+
     #rowsAfter(aggregateUlid, version) {
         return page(this.ctx.storage.sql.exec(
-            `SELECT ${COLUMNS} FROM events WHERE aggregate_ulid = ? AND version > ? ORDER BY version`,
+            `SELECT ${COLUMNS} FROM events WHERE aggregate_ulid = ? AND version > ? ORDER BY version LIMIT ?`,
             aggregateUlid,
             version,
-        )).rows;
+            DELIVERY_PAGE + 1,
+        ), DELIVERY_PAGE).rows;
     }
 
     #isForgotten(aggregateUlid) {

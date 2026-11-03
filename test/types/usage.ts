@@ -118,3 +118,18 @@ export async function handle(id: string): Promise<void> {
         }
     }
 }
+
+export function checkTypes(value: string): void {
+    // isUlid() is not a type guard: a string that is not a ULID stays a string.
+    if (!isUlid(value)) {
+        const length: number = value.length;
+        console.log(length);
+    }
+
+    const error = new ConsumerError({ consumer: 'UserProjection', cause: new Error('down') });
+    const versions: number[] = error.undelivered.map((meta) => meta.version);
+    const logged: string[] = error.toJSON().undelivered.map((meta) => meta.eventUlid);
+    const conflict = new ConcurrencyError({ aggregateType: 'UserAggregateRoot', aggregateUlid: value, expectedVersion: 1, actualVersion: 2 });
+
+    console.log(versions, logged, conflict.code === 'CONCURRENCY');
+}

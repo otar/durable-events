@@ -69,7 +69,7 @@ export class ConsumerError extends DurableEventsError {
         // properties of an error, thus these properties are not enumerable.
         hide(this, 'event', event);
         hide(this, 'events', events);
-        hide(this, 'failures', failures.map((failure) => hide({ consumer: failure.consumer, cause: failure.cause }, 'event', failure.event)));
+        hide(this, 'failures', failures.map((failure) => hide({ consumer: failure.consumer, cause: failure.cause }, 'event', failure.event ?? null)));
     }
 
     /**

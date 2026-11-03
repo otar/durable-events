@@ -99,7 +99,13 @@ export function configure(options = {}) {
 export function eventName(event) {
     // The class from the prototype: an own "constructor" property cannot hide it.
     const EventClass = Object.getPrototypeOf(event)?.constructor;
-    const name = typeof EventClass === 'function' ? EventClass.name : String(EventClass);
+
+    // For example an object with a null prototype.
+    if (typeof EventClass !== 'function') {
+        throw usage('recordThat() needs an object of an event class.');
+    }
+
+    const name = EventClass.name;
 
     if (config.events && config.events.get(name) !== EventClass) {
         throw usage(`${name} is not an event class from the events folder.`);

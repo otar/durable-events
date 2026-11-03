@@ -1,6 +1,6 @@
 import { waitUntil } from 'cloudflare:workers';
 import { checkFormerNames, config, defaultStoreName, eventClass, eventName } from './config.js';
-import { deliver, deliverWithoutLease, redeliverAggregate } from './delivery.js';
+import { deliver, deliverWithoutLease, markForgotten, redeliverAggregate, waitForDelivery } from './delivery.js';
 import { ConcurrencyError, ConsumerError, DurableEventsError } from './errors.js';
 import { checkPayloadSize, makeEvent, payloadOf, rebuild, schemaVersion } from './events.js';
 import { callStore } from './store.js';
@@ -179,8 +179,8 @@ export class AggregateRoot {
 
     static async #forget(AggregateClass, aggregateUlid, name) {
         const aggregate = AggregateRoot.#make(AggregateClass, aggregateUlid, name);
-        const types = [AggregateClass.name, ...checkFormerNames(AggregateClass)];
-        const result = await callStore(aggregate.#locator(), 'forget', aggregateUlid, types);
+        const locator = aggregate.#locator();
+        const result = await callStore(locator, 'forget', aggregateUlid, aggregateTypes(AggregateClass));
 
         if (!result.forgotten) {
             throw new DurableEventsError(
@@ -188,6 +188,10 @@ export class AggregateRoot {
                 `durable-events: ${aggregateUlid} belongs to ${result.aggregateType}, not to ${AggregateClass.name}.`,
             );
         }
+
+        // A delivery that runs now must not give an event to a consumer after its forget().
+        markForgotten(locator, aggregateUlid);
+        await waitForDelivery(locator, aggregateUlid, result.activeLease);
 
         const failures = [];
 
@@ -206,10 +210,10 @@ export class AggregateRoot {
         return result.events;
     }
 
-    static #redeliver(AggregateClass, aggregateUlid, name) {
+    static async #redeliver(AggregateClass, aggregateUlid, name) {
         const aggregate = AggregateRoot.#make(AggregateClass, aggregateUlid, name);
 
-        return redeliverAggregate(aggregate.#locator(), AggregateClass.name, aggregateUlid);
+        return redeliverAggregate(aggregate.#locator(), AggregateClass.name, aggregateUlid, aggregateTypes(AggregateClass));
     }
 
     get ulid() {
@@ -288,7 +292,12 @@ export class AggregateRoot {
 
         // Makes sure that load() can find the class of each event later. Without a Vite glob, this needs an import.
         for (const { event } of newEvents) {
-            if (await eventClass(event.meta.type) !== event.constructor) {
+            const StoredClass = await eventClass(event.meta.type).catch((cause) => {
+                // An error in the code, not an event from newer code.
+                throw cause.code === 'UNKNOWN_EVENT' ? usage(`${event.meta.type} is not an event class from the events folder.`, { cause }) : cause;
+            });
+
+            if (StoredClass !== event.constructor) {
                 throw usage(`${event.meta.type} is not the event class from the events folder.`);
             }
         }
@@ -347,6 +356,7 @@ export class AggregateRoot {
             await deliver({
                 locator,
                 aggregateType: this.constructor.name,
+                aggregateTypes: aggregateTypes(this.constructor),
                 aggregateUlid: this.#ulid,
                 token: this.#token,
                 delivered: result.delivery.delivered,
@@ -387,6 +397,9 @@ export class AggregateRoot {
             createdAt: new Date().toISOString(),
         });
 
+        // Before the state changes: after #apply(), nothing may throw.
+        const version = schemaVersion(copy.constructor);
+
         try {
             this.#apply(copy);
         } catch (error) {
@@ -399,7 +412,7 @@ export class AggregateRoot {
             recorded.add(event);
         }
 
-        this.#newEvents.push({ event: copy, json, schemaVersion: schemaVersion(copy.constructor) });
+        this.#newEvents.push({ event: copy, json, schemaVersion: version });
 
         return this;
     }
@@ -465,6 +478,11 @@ function checkClass(AggregateClass) {
     if (typeof AggregateClass.store !== 'function') {
         throw usage(`${AggregateClass.name}.store is not the store() method. Version 0.2 renamed "static store" to "static defaultStore".`);
     }
+}
+
+// The stored aggregate types that belong to a class: its name and its former names.
+function aggregateTypes(AggregateClass) {
+    return [AggregateClass.name, ...checkFormerNames(AggregateClass)];
 }
 
 function forgotten(aggregateType, aggregateUlid) {

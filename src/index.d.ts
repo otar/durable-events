@@ -16,6 +16,9 @@ export interface EventMeta {
 /** An event as the aggregate and the consumers get it: a frozen copy with `meta`. */
 export type Recorded<E extends object = object> = Readonly<E> & { readonly meta: EventMeta };
 
+/** The metadata of an event that a log can keep: no payload. */
+export type EventSummary = Pick<EventMeta, 'eventUlid' | 'type' | 'aggregateUlid' | 'version'>;
+
 /**
  * Base class for aggregates. Make an aggregate only with load() or start().
  */
@@ -193,6 +196,13 @@ export class DurableEventsError extends Error {
 
 /** Another request stored events for the same aggregate first. Load the aggregate again. */
 export class ConcurrencyError extends DurableEventsError {
+    constructor(details: {
+        aggregateType: string;
+        aggregateUlid: string;
+        expectedVersion: number;
+        actualVersion: number;
+        storedEvents?: Recorded[];
+    });
     readonly code: 'CONCURRENCY';
     readonly aggregateType: string;
     readonly aggregateUlid: string;
@@ -209,25 +219,35 @@ export interface ConsumerErrorLog {
     message: string;
     consumer: string;
     aggregateUlid: string | undefined;
-    event: Pick<EventMeta, 'eventUlid' | 'type' | 'aggregateUlid' | 'version'> | null;
+    event: EventSummary | null;
     cause: { name: string; message: string } | string;
     failures: Array<{
         consumer: string;
-        event: Pick<EventMeta, 'eventUlid' | 'type' | 'aggregateUlid' | 'version'> | null;
+        event: EventSummary | null;
         cause: { name: string; message: string } | string;
     }>;
-    undelivered: string[];
+    undelivered: EventSummary[];
     resumeAfter?: number;
 }
 
 /** A consumer threw an error. The events are stored. */
 export class ConsumerError extends DurableEventsError {
+    constructor(details: {
+        consumer: string;
+        event?: Recorded | null;
+        events?: Recorded[];
+        cause?: unknown;
+        failures?: Array<{ consumer: string; event?: Recorded | null; cause: unknown }>;
+        undelivered?: EventSummary[];
+        aggregateUlid?: string;
+        resumeAfter?: number;
+    });
     readonly code: 'CONSUMER_FAILED';
     /** The class name of the first consumer that failed. */
     readonly consumer: string;
     readonly aggregateUlid: string | undefined;
-    /** The ULIDs of aggregates that have events to deliver. */
-    undelivered: string[];
+    /** The events whose delivery is not complete, without payloads. The next save() or redeliver() delivers them. */
+    undelivered: EventSummary[];
     /** For replay(): all consumers have the events up to this sequence number. */
     resumeAfter?: number;
     /** The event that failed. Not enumerable, because it has the payload. */
@@ -269,7 +289,7 @@ export interface AppendEvent {
 }
 
 export type AppendResult =
-    | { stored: true; delivery?: { delivered: number } | null }
+    | { stored: true; lastVersion: number; delivery?: { delivered: number } | null }
     | { stored: false; forgotten?: true; lastVersion: number; storedCount: number };
 
 /**
@@ -318,10 +338,16 @@ export class EventStore<Env = unknown> extends DurableObject<Env> {
     /** Returns one page of all events of this instance after a sequence number, in the order of storage. */
     readAll(afterSequence?: number, limit?: number): { rows: StoredEventWithSequence[]; complete: boolean };
 
-    /** Erases the payloads of all events of an aggregate. The versions stay. */
+    /**
+     * Erases the payloads of all events of an aggregate. The versions stay.
+     * activeLease is the token of a delivery that runs now. That delivery stops at its next ack().
+     */
     forget(aggregateUlid: string, aggregateTypes?: string[]):
-        | { forgotten: true; events: number }
+        | { forgotten: true; events: number; activeLease: string | null }
         | { forgotten: false; aggregateType: string };
+
+    /** Returns the token of the delivery that runs now for a forgotten aggregate, or null. */
+    activeLease(aggregateUlid: string): string | null;
 
     /** Returns the size of the database in bytes, the last sequence number, and the aggregates with events to deliver. */
     stats(): { databaseSize: number; lastSequence: number; pendingDeliveries: number };
@@ -330,5 +356,8 @@ export class EventStore<Env = unknown> extends DurableObject<Env> {
 /** Makes a new ULID: 10 characters of time, then 16 random characters. */
 export function ulid(): string;
 
-/** Accepts only the canonical form: 26 capital Crockford base32 characters. */
-export function isUlid(value: unknown): value is string;
+/**
+ * Accepts only the canonical form: 26 capital Crockford base32 characters.
+ * A boolean, not a type guard: a string that is not a ULID is still a string.
+ */
+export function isUlid(value: unknown): boolean;
