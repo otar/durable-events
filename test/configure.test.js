@@ -1,8 +1,21 @@
-import { describe, expect, it } from 'vitest';
-import { configure, ulid } from '../src/index.js';
+import { env } from 'cloudflare:workers';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { AggregateRoot, EventConsumer, configure, ulid } from '../src/index.js';
+import NoteAggregateRoot from './fixtures/aggregates/NoteAggregateRoot.js';
 import UserAggregateRoot from './fixtures/aggregates/UserAggregateRoot.js';
 import UserCreated from './fixtures/events/UserCreated.js';
 import UserMarkedActive from './fixtures/events/UserMarkedActive.js';
+import { storedEvent } from './helpers.js';
+
+const fixtureEvents = import.meta.glob('./fixtures/events/*.js', { eager: true, import: 'default' });
+
+beforeEach(() => {
+    configure({ events: fixtureEvents });
+});
+
+afterEach(() => {
+    delete env.FAKE;
+});
 
 describe('configure()', () => {
     it('needs the events option', () => {
@@ -50,5 +63,201 @@ describe('configure()', () => {
         const user = await UserAggregateRoot.load(userUlid);
         expect(user.active).toBe(true);
         expect(user.history[1]).toBeInstanceOf(UserMarkedActive);
+    });
+});
+
+describe('configure() options', () => {
+    it('rejects an unknown option, and keeps the configuration', async () => {
+        const received = [];
+
+        class Recorder extends EventConsumer {
+            handle(event) {
+                received.push(event.meta.type);
+            }
+        }
+
+        configure({ events: fixtureEvents, consumers: [Recorder] });
+        expect(() => configure({ events: fixtureEvents, consumer: [] })).toThrow('has no option "consumer"');
+
+        // The failed call did not replace the consumers.
+        await NoteAggregateRoot.start().add('Text').save();
+        expect(received).toEqual(['NoteAdded']);
+    });
+
+    it('needs the name of the binding, not the binding object', () => {
+        expect(() => configure({ events: fixtureEvents, binding: env.EVENT_STORE })).toThrow('not the binding object');
+        expect(() => configure({ events: fixtureEvents, binding: '' })).toThrow('"binding" must be the name of a Durable Object binding');
+        expect(() => configure({ events: fixtureEvents, binding: 'EVENT_STORE' })).not.toThrow();
+    });
+
+    it('rejects an array of events', () => {
+        expect(() => configure({ events: [UserCreated] })).toThrow('"events" must be a Vite glob object or a function');
+    });
+
+    it('rejects two files with the same name in a glob, and names both paths', () => {
+        class First {}
+        class Second {}
+        Object.defineProperty(First, 'name', { value: 'UserCreated' });
+        Object.defineProperty(Second, 'name', { value: 'UserCreated' });
+
+        const events = { './events/a/UserCreated.js': First, './events/b/UserCreated.js': Second };
+        expect(() => configure({ events })).toThrow(/\.\/events\/a\/UserCreated\.js and \.\/events\/b\/UserCreated\.js give the same event name UserCreated/);
+    });
+
+    it('rejects an arrow function as the default export', () => {
+        // The name comes from the variable, but an arrow function is not a class.
+        const UserCreated = () => {};
+        expect(() => configure({ events: { './events/UserCreated.js': UserCreated } })).toThrow('must have one class, named UserCreated');
+    });
+
+    it('rejects formerNames with the current class name', () => {
+        class TaskRemoved {
+            static formerNames = ['TaskRemoved'];
+        }
+
+        expect(() => configure({ events: { './events/TaskRemoved.js': TaskRemoved } })).toThrow('TaskRemoved.formerNames has the current name');
+    });
+});
+
+describe('Renamed events without a Vite glob', () => {
+    class ListAggregateRoot extends AggregateRoot {
+        history = [];
+
+        applyEvents(event) {
+            this.history.push(event);
+        }
+    }
+
+    const append = (aggregateUlid, type, payload) =>
+        env.EVENT_STORE.getByName('global').append('ListAggregateRoot', aggregateUlid, 0, [storedEvent(1, type, payload)]);
+
+    beforeEach(() => {
+        configure({ events: (name) => import(`./fixtures/renamed-events/${name}.js`) });
+    });
+
+    it('loads a stored event with a former name as the renamed class', async () => {
+        const listUlid = ulid();
+        await append(listUlid, 'TaskDeleted', { name: 'One' });
+
+        const { default: TaskRemoved } = await import('./fixtures/renamed-events/TaskRemoved.js');
+        const list = await ListAggregateRoot.load(listUlid);
+        expect(list.history[0]).toBeInstanceOf(TaskRemoved);
+        expect(list.history[0].name).toBe('One');
+        expect(list.history[0].meta.type).toBe('TaskRemoved');
+    });
+
+    it('rejects a file that re-exports a class without the name in formerNames', async () => {
+        const listUlid = ulid();
+        await append(listUlid, 'ReportShut', { reason: 'done' });
+
+        const error = await ListAggregateRoot.load(listUlid).catch((caught) => caught);
+        expect(error.code).toBe('USAGE');
+        expect(error.message).toContain('must have one class, named ReportShut');
+    });
+});
+
+describe('Order of the consumers', () => {
+    it('follows the sorted paths of a glob, not the order of its keys', async () => {
+        const order = [];
+        const make = (label) => class extends EventConsumer {
+            handle() {
+                order.push(label);
+            }
+        };
+
+        // Keys in reverse order. Capital letters sort before small letters.
+        const consumers = {
+            './consumers/b.js': make('b'),
+            './consumers/B.js': make('B'),
+            './consumers/a.js': make('a'),
+            './consumers/A.js': make('A'),
+        };
+
+        configure({ events: fixtureEvents, consumers });
+        await NoteAggregateRoot.start().add('Text').save();
+        expect(order).toEqual(['A', 'B', 'a', 'b']);
+    });
+});
+
+describe('Event store location', () => {
+    // A namespace that records its calls, and forwards them to the real event store.
+    function fakeNamespace() {
+        const calls = { idFromName: [], get: [], getByName: [] };
+
+        const namespace = {
+            idFromName(name) {
+                calls.idFromName.push(name);
+                return env.EVENT_STORE.idFromName(name);
+            },
+            get(id, options) {
+                calls.get.push(options);
+                return env.EVENT_STORE.get(id);
+            },
+            getByName(name) {
+                calls.getByName.push(name);
+                return env.EVENT_STORE.getByName(name);
+            },
+        };
+
+        return { namespace, calls };
+    }
+
+    it('gives the locationHint to get() with the id of the name', async () => {
+        const { namespace, calls } = fakeNamespace();
+        env.FAKE = namespace;
+        configure({ events: fixtureEvents, binding: 'FAKE', locationHint: 'weur' });
+
+        const note = NoteAggregateRoot.start();
+        await note.add('Text').save();
+
+        expect(calls.idFromName).toContain(note.ulid);
+        expect(calls.get).toContainEqual({ locationHint: 'weur' });
+        expect(calls.getByName).toEqual([]);
+        expect((await NoteAggregateRoot.load(note.ulid)).notes).toEqual(['Text']);
+    });
+
+    it('calls getByName() without a locationHint', async () => {
+        const { namespace, calls } = fakeNamespace();
+        env.FAKE = namespace;
+        configure({ events: fixtureEvents, binding: 'FAKE' });
+
+        const note = NoteAggregateRoot.start();
+        await note.add('Text').save();
+
+        expect(calls.getByName).toContain(note.ulid);
+        expect(calls.get).toEqual([]);
+        expect(calls.idFromName).toEqual([]);
+    });
+
+    it('uses the namespace that jurisdiction() returns', async () => {
+        // Local workerd does not support jurisdiction(), thus only a fake can test it.
+        const { namespace, calls } = fakeNamespace();
+        const jurisdictions = [];
+
+        env.FAKE = {
+            jurisdiction(name) {
+                jurisdictions.push(name);
+                return namespace;
+            },
+            getByName() {
+                throw new Error('The namespace without the jurisdiction must not be used.');
+            },
+        };
+
+        configure({ events: fixtureEvents, binding: 'FAKE', jurisdiction: 'eu' });
+
+        const note = NoteAggregateRoot.start();
+        await note.add('Text').save();
+
+        expect(jurisdictions).toContain('eu');
+        expect(new Set(jurisdictions)).toEqual(new Set(['eu']));
+        expect(calls.getByName).toContain(note.ulid);
+    });
+
+    it('rejects a locationHint or a jurisdiction that is not a string that is not empty', () => {
+        for (const value of ['', 5, {}, null, true]) {
+            expect(() => configure({ events: fixtureEvents, locationHint: value })).toThrow('"locationHint" must be a string');
+            expect(() => configure({ events: fixtureEvents, jurisdiction: value })).toThrow('"jurisdiction" must be a string');
+        }
     });
 });
