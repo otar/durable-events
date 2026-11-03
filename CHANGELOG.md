@@ -59,12 +59,12 @@ This file lists the changes of each version. The format follows [Keep a Changelo
 
 ### Upgrade from 0.2 to 0.3
 
-1. Make sure that each consumer is safe to run again for the same event. A consumer must not depend on the order of the calls. For example, keep the version of each row of a read model. Change a row only for a newer event (see `UserProjection` in the README).
+1. Make sure that each consumer is safe to run again for the same event. A consumer must not depend on the order of the calls. For example, keep the version of each row of a read model. Change a row only for a newer event (see `BalanceProjection` in the README, or `UserProjection` in [docs/reference.md](docs/reference.md#consumers)).
 2. Use `error.code` for the errors of the library.
 3. If your code reads `meta` from the object that it gave to `recordThat()`, read `unsavedEvents` instead.
 4. Rename the fields of your aggregates that have the names `ulid`, `version`, `unsavedEvents`, `recordThat`, or `save`.
 5. Deploy the new version to 100% at once, not as a gradual deployment. Versions 0.2 and 0.3 deliver in different ways: a Worker of version 0.2 delivers without the lease.
-6. To deliver stopped deliveries without a new `save()`, add a cron trigger with `redeliver()` (see Delivery in the README).
+6. To deliver stopped deliveries without a new `save()`, add a cron trigger with `redeliver()` (see [Delivery](docs/reference.md#delivery) in docs/reference.md).
 
 The event store makes the new tables itself. Thus no new migration is necessary. The events of version 0.2 count as delivered, and no consumer gets them again. To give them to a new consumer, use `replay()`. During the deployment, a Worker of version 0.3 can call an event store that still runs version 0.2. Then `save()` delivers its events without a lease, as version 0.2 did.
 

@@ -1,6 +1,6 @@
 # durable-events: syntax plan
 
-> **Note:** The [README](../README.md) is the reference for the current version. This file records the design decisions and their history. Version 0.3.0 changed some decisions:
+> **Note:** The [README](../README.md) and the [reference](reference.md) describe the current version. This file records the design decisions and their history. Version 0.3.0 changed some decisions:
 >
 > - The delivery uses a lease, and it delivers each event at least one time.
 > - `replay()` gives the stored events to consumers again.
@@ -922,11 +922,11 @@ Implemented in version 0.3.0:
 - The RPC method `stats()`, for monitoring.
 - TypeScript declarations.
 
-Version 0.3.0 changed these statements of the plan. The README has the current behavior:
+Version 0.3.0 changed these statements of the plan. The [reference](reference.md) has the current behavior:
 
 - Section 1: `replay()` and TypeScript declarations are in scope now.
 - Section 2 and section 5.3: if another `save()` of the aggregate holds the lease, `save()` returns before its events are delivered.
-- Section 3: the `UserCreated` event of the README has no password hash (section 4.2).
+- Section 3: the `UserCreated` event of the reference has no password hash (section 4.2).
 - Section 4.2: the names `meta` and `constructor` are reserved. A property with a symbol key, and a property that is not enumerable, cause an error.
 - Section 5.1 and section 5.2: the members `start()`, `fromHistory()`, `forget()`, `redeliver()`, `unsavedEvents`, and `storeName` are new. `load()` and `start()` throw an error for a field with the name `ulid`, `version`, `unsavedEvents`, `recordThat`, or `save`.
 - Section 6.3: the library has `replay()`.
