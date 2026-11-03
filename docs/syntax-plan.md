@@ -1,6 +1,15 @@
 # durable-events: syntax plan
 
-Status: approved. Version 0.2.0 of the library in `src/` implements this plan. Section 12 shows the decisions, and section 13 shows what is implemented.
+> **Note:** The [README](../README.md) is the reference for the current version. This file records the design decisions and their history. Version 0.3.0 changed some decisions:
+>
+> - The delivery uses a lease, and it delivers each event at least one time.
+> - `replay()` gives the stored events to consumers again.
+> - The consumers run in consumer-major order.
+> - Apply what you store: `recordThat()` applies a frozen copy, made from the JSON payload.
+>
+> [CHANGELOG.md](../CHANGELOG.md) lists all changes. Section 13 lists the statements of this plan that version 0.3.0 changed.
+
+Status: approved. Version 0.3.0 of the library in `src/` implements this plan, with the changes of section 13. Section 12 shows the decisions, and section 13 shows what is implemented.
 
 This library follows [spatie/laravel-event-sourcing v7](https://spatie.be/docs/laravel-event-sourcing/v7/introduction), but it has fewer features.
 
@@ -264,7 +273,7 @@ Form B works because the library does not need a base class to identify an event
 - Do not use private fields (`#name`) in an event. An object from `Object.create()` does not have them.
 - The library freezes each event, and each array and object in its payload. A consumer cannot change an event.
 - The library reserves the property name `meta`.
-- Do not put a secret, for example a plain password, in an event. The event store keeps each event permanently. Store a hash of the password.
+- Do not put a secret in an event, for example a password, a password hash, or a token. The event store keeps each event permanently. (An earlier version of this rule put a password hash in the event. Version 0.3.0 changed it.)
 
 ### 4.3 Metadata
 
@@ -360,20 +369,20 @@ For a new ULID, `load()` still calls the event store one time, and it reads 0 ro
 - If `applyEvents()` has no `case` for an event, the event changes nothing. This behavior is correct for an event that does not change the state.
 - Each `case` label is an event class (form B, section 6.4). ESLint (`no-undef`) finds a typo in a label.
 
-An alternative to the class name is the class itself: `switch (event.constructor) { case UserCreated: ... }`. Section 6.4 compares the two forms.
+The alternative is the class name as a string: `switch (event.constructor.name) { case 'UserCreated': ... }`. Section 6.4 compares the two forms.
 
 ### 5.3 What `save()` does
 
 1. If there are no new events, `save()` returns immediately.
 2. `save()` checks the size of each event (section 8.7). In form 2, it also loads the class of each new event through the `events` function and checks the class name (section 7.3). If a check fails, `save()` throws an error and stores nothing.
 3. It sends all new events and the expected version to the event store, in one call.
-4. The event store starts one SQLite transaction. It makes sure that the last stored version is equal to the expected version. Then it inserts the events.
-5. If the versions are not equal, the event store inserts nothing. `save()` then throws a `ConcurrencyError`, and the new events stay in the aggregate.
+4. The event store starts one SQLite transaction. It compares the last stored version with the expected version. If they are equal, it inserts the events.
+5. If the versions are not equal, the event store compares each stored event after the expected version with the event at the same place in the batch. If they are the same, for example after a retry, it inserts only the rest of the batch. Else it inserts nothing, and it returns `storedCount`: the number of events at the start of the batch that it has already. `save()` then throws a `ConcurrencyError` with these events in `error.storedEvents`. The other new events stay in the aggregate.
 6. If the event store inserted the events, the aggregate clears its list of new events.
-7. For each event that the event store inserted in step 4, in version order, `save()` calls `handle()` of each consumer, in run order (section 6.2).
+7. If `save()` gets the delivery lease of the aggregate, it delivers the new events, and the events that other calls stored in the meantime, in version order. Each consumer, in run order (section 6.2), gets all events of a batch before the next consumer gets them. If another call holds the lease, that call delivers the events.
 8. `save()` returns the aggregate.
 
-If a consumer throws an error in step 7, `save()` stops. The other consumers do not get this event, and no consumer gets the later events. `save()` then throws a `ConsumerError`:
+If a consumer throws an error in step 7, the delivery stops. The later consumers do not get the batch, and the next `save()` of the aggregate, or `redeliver()`, delivers it again. `save()` then throws a `ConsumerError`:
 
 - `error.cause` is the original error.
 - `error.event` is the event.
@@ -416,7 +425,7 @@ try {
 ### 6.2 Run order
 
 - If `consumers` is an array, the consumers run in the order of the array. This works in both forms.
-- If `consumers` is a Vite glob object, the consumers run in the order of their file paths. Vite sorts the paths by character code: digits, then capital letters, then small letters.
+- If `consumers` is a Vite glob object, the consumers run in the order of their file paths. `configure()` sorts the paths by character code: digits, then capital letters, then small letters.
 
 Put consumers with side effects, for example an email, after the consumers that write read models. If the order matters and you use Vite, give an array.
 
@@ -598,7 +607,7 @@ CAUTION: Do not set `"keep_names": false` in wrangler. In Vite, always set `keep
 
 Two checks find changed class names before the event store gets an event:
 
-1. At start-up, `configure()` compares the names of its own classes with the real names, for example `AggregateRoot.name` with `'AggregateRoot'`. The library is in the same bundle as your code. Thus, if a minifier changed all class names, it also changed these names. This check works in both forms. If it fails, the Worker does not start.
+1. At start-up, `configure()` compares the name of its own class `EventConsumer` with the real name: `EventConsumer.name` with `'EventConsumer'`. The library is in the same bundle as your code. Thus, if a minifier changed all class names, it also changed these names. This check works in both forms. If it fails, the Worker does not start.
 2. The check of section 4.4 compares each event class name with its file name. In form 1, it runs at start-up. In form 2, it runs in `save()`.
 
 Check 1 does not find one class that the bundler renamed because two modules use the same name. Check 2 finds this case, but for event classes only. Thus always keep the class names (the CAUTION above).
@@ -617,7 +626,7 @@ Check 1 does not find one class that the bundler renamed because two modules use
 
 1. Another instance of the same Durable Object, with `static defaultStore` or with `store(name)`. The rest of this section explains it.
 2. Another Durable Object binding, with `static binding = 'ORDER_EVENTS'`. Use this if one aggregate class must have its own Durable Object class. The binding must use a different class name. For example, add `export class OrderEventStore extends EventStore {}` to your Worker entry, with its own `new_sqlite_classes` migration. Two bindings with the same class name use the same instances.
-3. Another kind of store, for example an in-memory store for tests. The implementation plan will define it.
+3. Another kind of store, for example an in-memory store for tests. The library does not have one. For a unit test of an aggregate, `fromHistory()` needs no event store (version 0.3.0).
 
 ```js
 export default class OrderAggregateRoot extends AggregateRoot {
@@ -853,7 +862,7 @@ The library gets the binding through `import { env } from 'cloudflare:workers'`.
    - Log the event ULID (`meta.eventUlid`) of each failure.
    - If its throughput is sufficient, use the default event store, `'global'`. Then a small replay function is easy to add later. With `'per-aggregate'`, a replay needs the list of object IDs from the Cloudflare REST API (section 8.2).
 5. **Personal data.** Events are permanent. You cannot delete an email address from an event. Put as little personal data in events as you can.
-6. **Tests.** The implementation plan will define an in-memory store for unit tests. For integration tests, use the Cloudflare Vitest integration (`@cloudflare/vitest-plugin`).
+6. **Tests.** For a unit test of an aggregate, `fromHistory()` and `unsavedEvents` need no event store (version 0.3.0). For integration tests, use the Cloudflare Vitest integration (`@cloudflare/vitest-plugin`).
 7. **Custom metadata.** An audit trail often needs the user that started the action, or a request ID. A possible later addition: `recordThat(event, { actorUlid })`. The library then stores the value in `event.meta.custom`.
 8. **Large aggregates.** `load()` reads the events in pages (section 8.7). Thus the limits for one aggregate are 10 GB of storage, and the time and memory of the Worker to apply all events. There are no snapshots. Thus design each aggregate with a limited life, for example one order, not one customer for all time.
 
@@ -879,9 +888,9 @@ The library gets the binding through `import { env } from 'cloudflare:workers'`.
 | 5 | Labels in a `switch` (section 6.4) | Decided | The class (form B) |
 | 6 | Event store mode (section 8.2) | Decided | `'global'` is the default. `'per-aggregate'` is the other value. |
 
-## 13. Implementation status (version 0.2.0)
+## 13. Implementation status (version 0.3.0)
 
-Implemented:
+Implemented in version 0.2.0:
 
 - The library makes ULIDs itself (`src/ulid.js`). Thus it has no runtime dependencies. The only runtime import is `cloudflare:workers`.
 - The package format: ES modules only.
@@ -897,9 +906,41 @@ Implemented:
 - `save()` calls `append()` one more time after a Durable Object reset (`error.retryable` or `error.durableObjectReset`, but not `error.overloaded`).
 - A failed upcaster gives an error with the class name and the event ULID.
 
+Implemented in version 0.3.0:
+
+- Delivery with a lease. The event store keeps a delivery cursor and a lease for each aggregate (table `deliveries`, `WITHOUT ROWID`). The consumers get the events of each aggregate in version order, at least one time.
+- `save()` sends a lease token with `append()` if there are consumers. If `append()` gives the lease, `save()` delivers the events, and it calls `ack()` after each batch. `ack()` returns the events that other calls stored in the meantime. If another call holds the lease, `save()` returns, and that call delivers the events. A lease expires after 60 seconds.
+- `redeliver()` for a cron trigger, and `AggregateRoot.redeliver(ulid)` for one aggregate. After a consumer error, the lease is free, and the next `save()` or `redeliver()` delivers the events again.
+- Consumer-major order, `static independent`, and `handleAll(events)`.
+- `replay()`, with the property `static replay = false` of section 6.3. It reads one instance with the RPC method `readAll()`.
+- `forget()`, and the consumer method `forget()`. The table `forgotten` keeps the forgotten ULIDs.
+- Apply what you store: `recordThat()` does not change the event object of your code. The aggregate and the consumers get a frozen copy, made from the JSON payload. The size check of the payload runs in `recordThat()`.
+- `start()`, `fromHistory()`, and `unsavedEvents`.
+- `static storeName`, and the options `locationHint` and `jurisdiction` of `configure()`. `configure()` throws an error for an unknown option.
+- `DurableEventsError` with a `code` for all errors of the library. A `ConsumerError` keeps the events in properties that are not enumerable, and it has `toJSON()`.
+- Each call to the event store tries 3 times at most, with backoff and a new stub (`src/store.js`).
+- The RPC method `stats()`, for monitoring.
+- TypeScript declarations.
+
+Version 0.3.0 changed these statements of the plan. The README has the current behavior:
+
+- Section 1: `replay()` and TypeScript declarations are in scope now.
+- Section 2 and section 5.3: if another `save()` of the aggregate holds the lease, `save()` returns before its events are delivered.
+- Section 3: the `UserCreated` event of the README has no password hash (section 4.2).
+- Section 4.2: the names `meta` and `constructor` are reserved. A property with a symbol key, and a property that is not enumerable, cause an error.
+- Section 5.1 and section 5.2: the members `start()`, `fromHistory()`, `forget()`, `redeliver()`, `unsavedEvents`, and `storeName` are new. `load()` and `start()` throw an error for a field with the name `ulid`, `version`, `unsavedEvents`, `recordThat`, or `save`.
+- Section 6.3: the library has `replay()`.
+- Section 8.3 and section 8.4: the event store also has the tables `deliveries` and `forgotten`, and the RPC methods `ack()`, `claim()`, `undelivered()`, `readAll()`, `forget()`, and `stats()`. After a retry, `append()` compares each stored event of the batch, not only the last one.
+- Section 8.6: with consumers, one `save()` of one event writes 4 rows: 2 for the event, and 2 for the delivery row (measured in local workerd).
+- Section 8.7: `recordThat()` checks the size of each payload.
+- Section 9: the library also exports `DurableEventsError`, `redeliver()`, and `replay()`. `configure()` also has the options `locationHint` and `jurisdiction`.
+- Section 10, item 4: `redeliver()` and `replay()` repair a read model.
+- Section 10, item 5: `forget()` erases the payloads of an aggregate.
+
 Not implemented:
 
-- The in-memory store for tests (section 10, item 6, and section 8.1, item 3).
+- An in-memory store for tests (section 8.1, item 3). For a unit test of an aggregate, `fromHistory()` needs no event store.
+- Snapshots, and custom metadata (section 10, item 7).
 
 ## 14. How this plan was tested
 
