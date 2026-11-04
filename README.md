@@ -32,6 +32,75 @@ Requirements: SQLite-backed Durable Objects, and a Workers runtime with `getByNa
 
 Your `package.json` must have `"type": "module"`. Vite finds the event and consumer files, thus you keep no lists. For a project without Vite, see [Without Vite](#without-vite).
 
+## Quick start
+
+After [Install](#install), a new project needs three files. The Worker entry, `src/index.js`, calls `configure()` and exports the `EventStore` class.
+
+`wrangler.jsonc`:
+
+```jsonc
+{
+    "name": "my-app",
+    "main": "src/index.js",
+    "compatibility_date": "2026-11-01",
+    "durable_objects": {
+        "bindings": [{ "name": "EVENT_STORE", "class_name": "EventStore" }]
+    },
+    "migrations": [{ "tag": "v1", "new_sqlite_classes": ["EventStore"] }]
+}
+```
+
+`vite.config.js`:
+
+```js
+import { cloudflare } from '@cloudflare/vite-plugin';
+import { defineConfig } from 'vite';
+
+export default defineConfig({
+    plugins: [cloudflare()],
+    build: {
+        // The class names are the event names in the event store.
+        // This option keeps them, also if you minify.
+        rolldownOptions: { output: { keepNames: true } },
+    },
+});
+```
+
+`src/index.js`:
+
+```js
+import { configure } from 'durable-events';
+
+configure({
+    events: import.meta.glob('./events/*.js', { eager: true, import: 'default' }),
+    consumers: import.meta.glob('./consumers/*.js', { eager: true, import: 'default' }),
+});
+
+// The Durable Object class of the event store.
+export { EventStore } from 'durable-events';
+
+export default {
+    async fetch(request) {
+        // Your request handler, as in Use.
+        return new Response('OK');
+    },
+};
+```
+
+Then do these steps:
+
+1. Add the event classes to `src/events/` (see [Events](#events)).
+2. Add the aggregate classes to `src/aggregates/` (see [Aggregates](#aggregates)).
+3. If you need consumers, add the consumer classes to `src/consumers/` (see [Consumers](#consumers)). Without this folder, there are no consumers.
+4. If a consumer uses D1, add the D1 database to `wrangler.jsonc`, as in [Setup](#setup). The example consumer `UserProjection` uses D1.
+5. Run `npx vite dev`.
+
+A consumer that you add later does not get the earlier events. `replay()` gives these events to the consumer (see [Replay](#replay)).
+
+Cloudflare needs three parts for a SQLite-backed Durable Object: the binding, the migration, and the export of the class from the Worker entry. The binding and the migration are in `wrangler.jsonc`. The Workers runtime gets the class from the exports of the Worker entry. Thus these parts are in your project, not in the library.
+
+The other examples in this README put `configure()` in the file `src/event-sourcing.js`, and the Worker entry imports this file. In a project of this section, `src/index.js` calls `configure()`. Thus a test imports `src/index.js` in place of `src/event-sourcing.js` (see [Testing your aggregates](#testing-your-aggregates)).
+
 ## Setup
 
 `wrangler.jsonc` (the D1 database is for the read model of the example):
