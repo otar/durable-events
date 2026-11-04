@@ -1,7 +1,7 @@
 import { runInDurableObject } from 'cloudflare:test';
 import { env } from 'cloudflare:workers';
 import { beforeEach, describe, expect, it } from 'vitest';
-import { AggregateRoot, configure, ulid } from '../src/index.js';
+import { AggregateRoot, setupDurableEvents, ulid } from '../src/index.js';
 import TaskListAggregateRoot from './fixtures/aggregates/TaskListAggregateRoot.js';
 import TaskRemoved from './fixtures/events/TaskRemoved.js';
 
@@ -13,7 +13,7 @@ function storedEvent(version, type, payload, schemaVersion) {
 }
 
 beforeEach(() => {
-    configure({
+    setupDurableEvents({
         events: import.meta.glob('./fixtures/events/*.js', { eager: true, import: 'default' }),
     });
 });
@@ -51,7 +51,7 @@ describe('Upcasters', () => {
 
         class NoteBookAggregateRoot extends AggregateRoot {}
 
-        configure({ events: { './events/NoteTagged.js': NoteTagged } });
+        setupDurableEvents({ events: { './events/NoteTagged.js': NoteTagged } });
         const aggregateUlid = ulid();
         await globalStore().append('NoteBookAggregateRoot', aggregateUlid, 0, [storedEvent(1, 'NoteTagged', {}, 1)]);
         await NoteBookAggregateRoot.load(aggregateUlid);
@@ -84,7 +84,7 @@ describe('Upcasters', () => {
 
         class BrokenAggregateRoot extends AggregateRoot {}
 
-        configure({ events: { './events/BrokenEvent.js': BrokenEvent } });
+        setupDurableEvents({ events: { './events/BrokenEvent.js': BrokenEvent } });
         const aggregateUlid = ulid();
         const stored = storedEvent(1, 'BrokenEvent', {}, 1);
         await globalStore().append('BrokenAggregateRoot', aggregateUlid, 0, [stored]);
@@ -101,7 +101,7 @@ describe('Upcasters', () => {
 
         class BadAggregateRoot extends AggregateRoot {}
 
-        configure({ events: { './events/BadEvent.js': BadEvent } });
+        setupDurableEvents({ events: { './events/BadEvent.js': BadEvent } });
         const aggregateUlid = ulid();
         await globalStore().append('BadAggregateRoot', aggregateUlid, 0, [storedEvent(1, 'BadEvent', {}, 1)]);
 
@@ -130,7 +130,7 @@ describe('Former names', () => {
         class TaskArchived extends TaskRemoved {}
 
         const events = import.meta.glob('./fixtures/events/*.js', { eager: true, import: 'default' });
-        expect(() => configure({ events: { ...events, './events/TaskArchived.js': TaskArchived } })).not.toThrow();
+        expect(() => setupDurableEvents({ events: { ...events, './events/TaskArchived.js': TaskArchived } })).not.toThrow();
 
         class SpecialTaskListAggregateRoot extends TaskListAggregateRoot {}
 

@@ -319,7 +319,7 @@ function replayConsumers(consumers) {
 // Without consumers, a redelivery would mark the events as delivered, and no consumer would get them.
 function requireConsumers(method) {
     if (config.consumers.length === 0) {
-        throw usage(`${method}() needs consumers: without them, it would mark the events as delivered. Give the consumers to configure() first.`);
+        throw usage(`${method}() needs consumers: without them, it would mark the events as delivered. Give the consumers to setupDurableEvents() first.`);
     }
 }
 

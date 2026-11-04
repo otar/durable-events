@@ -25,7 +25,7 @@ export class AggregateRoot {
     /** The name of one event store instance for all aggregates of this class. It replaces defaultStore. */
     static storeName = undefined;
 
-    /** Name of the Durable Object binding. The default comes from configure(). */
+    /** Name of the Durable Object binding. The default comes from setupDurableEvents(). */
     static binding = undefined;
 
     // A subclass can have static formerNames: the earlier names of the class.

@@ -1,6 +1,6 @@
 import { env } from 'cloudflare:workers';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { ConcurrencyError, ConsumerError, DurableEventsError, EventConsumer, configure, redeliver, ulid } from '../src/index.js';
+import { ConcurrencyError, ConsumerError, DurableEventsError, EventConsumer, redeliver, setupDurableEvents, ulid } from '../src/index.js';
 import NoteAggregateRoot from './fixtures/aggregates/NoteAggregateRoot.js';
 import UserAggregateRoot from './fixtures/aggregates/UserAggregateRoot.js';
 import UserCreated from './fixtures/events/UserCreated.js';
@@ -25,7 +25,7 @@ class FlakyUserAggregateRoot extends UserAggregateRoot {
 
 beforeEach(() => {
     seen = [];
-    configure({ events, consumers: [Projection] });
+    setupDurableEvents({ events, consumers: [Projection] });
 });
 
 afterEach(() => {
@@ -45,7 +45,7 @@ describe('Delivery order', () => {
             }
         }
 
-        configure({ events, consumers: [ActivationReactor, Projection] });
+        setupDurableEvents({ events, consumers: [ActivationReactor, Projection] });
         const user = UserAggregateRoot.start();
         await user.create('otar@example.com', 'hash').save();
 
@@ -82,7 +82,7 @@ describe('Delivery order', () => {
             }
         }
 
-        configure({ events, consumers: [SlowProjection] });
+        setupDurableEvents({ events, consumers: [SlowProjection] });
         const first = UserAggregateRoot.start();
         const saving = first.create('otar@example.com', 'hash').save();
         await blocked;
@@ -217,12 +217,12 @@ describe('redeliver()', () => {
         ], { token: 'stopped' });
         await expireLeases(store);
 
-        configure({ events });
+        setupDurableEvents({ events });
         await expect(redeliver({ store })).rejects.toMatchObject({ code: 'USAGE' });
         await expect(UserAggregateRoot.store(store).redeliver(userUlid)).rejects.toMatchObject({ code: 'USAGE' });
         expect(await deliveryRows(store)).toHaveLength(1);
 
-        configure({ events, consumers: [Projection] });
+        setupDurableEvents({ events, consumers: [Projection] });
         expect(await UserAggregateRoot.store(store).redeliver(userUlid)).toBe(1);
         expect(seen).toEqual(['Projection UserCreated@1']);
     });
@@ -268,7 +268,7 @@ describe('forget() during a delivery', () => {
             }
         }
 
-        configure({ events, consumers: [Forgetter, ReadModel] });
+        setupDurableEvents({ events, consumers: [Forgetter, ReadModel] });
         const user = UserAggregateRoot.start();
         await user.create('secret@example.com', 'hash').markActive().save();
 
@@ -286,7 +286,7 @@ describe('forget() during a delivery', () => {
             }
         }
 
-        configure({ events, consumers: [ReadModel] });
+        setupDurableEvents({ events, consumers: [ReadModel] });
         const userUlid = ulid();
         const store = env.EVENT_STORE.getByName('global');
 
@@ -319,7 +319,7 @@ describe('forget() during a delivery', () => {
             }
         }
 
-        configure({ events, consumers: [BrokenEraser, Projection] });
+        setupDurableEvents({ events, consumers: [BrokenEraser, Projection] });
         const user = UserAggregateRoot.start();
         await user.create('otar@example.com', 'hash').save();
 
@@ -341,7 +341,7 @@ describe('Delivery pages', () => {
             }
         }
 
-        configure({ events, consumers: [BatchProjection] });
+        setupDurableEvents({ events, consumers: [BatchProjection] });
         const noteUlid = ulid();
         const backlog = Array.from({ length: 250 }, (value, index) => storedEvent(index + 1, 'NoteAdded', { text: `${index + 1}`, tags: [] }));
         await env.EVENT_STORE.getByName(noteUlid).append('NoteAggregateRoot', noteUlid, 0, backlog, { token: 'stopped' });
@@ -396,7 +396,7 @@ describe('Recovery', () => {
             }
         }
 
-        configure({ events, consumers: [FailingProjection] });
+        setupDurableEvents({ events, consumers: [FailingProjection] });
         const store = `sweep-${ulid()}`;
         const instance = env.EVENT_STORE.getByName(store);
         const good = [ulid(), ulid()];
@@ -443,7 +443,7 @@ describe('Consumer errors', () => {
             }
         }
 
-        configure({ events, consumers: [FirstConsumer, FlakyProjection] });
+        setupDurableEvents({ events, consumers: [FirstConsumer, FlakyProjection] });
         const user = UserAggregateRoot.start();
         const error = await user.create('otar@example.com', 'hash').save().catch((caught) => caught);
 
@@ -470,7 +470,7 @@ describe('Consumer errors', () => {
             }
         }
 
-        configure({ events, consumers: [Analytics, Projection] });
+        setupDurableEvents({ events, consumers: [Analytics, Projection] });
         const user = UserAggregateRoot.start();
         const error = await user.create('otar@example.com', 'hash').markActive().save().catch((caught) => caught);
 
@@ -495,7 +495,7 @@ describe('handleAll()', () => {
             }
         }
 
-        configure({ events, consumers: [BatchProjection, Projection] });
+        setupDurableEvents({ events, consumers: [BatchProjection, Projection] });
         await UserAggregateRoot.start().create('otar@example.com', 'hash').markActive().save();
 
         expect(batches).toEqual([[1, 2]]);

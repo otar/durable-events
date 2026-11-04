@@ -1,7 +1,7 @@
 import { runInDurableObject } from 'cloudflare:test';
 import { env } from 'cloudflare:workers';
 import { beforeEach, describe, expect, it } from 'vitest';
-import { EventConsumer, configure, ulid } from '../src/index.js';
+import { EventConsumer, setupDurableEvents, ulid } from '../src/index.js';
 import UserAggregateRoot from './fixtures/aggregates/UserAggregateRoot.js';
 import { deliveryRows, expireLeases, storedEvent } from './helpers.js';
 
@@ -28,7 +28,7 @@ const settle = async (call) => await call();
 const versions = (rows) => rows.map((row) => row.version);
 
 beforeEach(() => {
-    configure({ events });
+    setupDurableEvents({ events });
 });
 
 describe('append()', () => {
@@ -408,7 +408,7 @@ describe('a table of version 0.2', () => {
             }
         }
 
-        configure({ events, consumers: [Projection] });
+        setupDurableEvents({ events, consumers: [Projection] });
 
         const users = UserAggregateRoot.store(name);
         const user = await users.load(userUlid);

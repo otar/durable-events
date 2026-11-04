@@ -1,7 +1,7 @@
 import { runInDurableObject } from 'cloudflare:test';
 import { env } from 'cloudflare:workers';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { AggregateRoot, ConcurrencyError, ConsumerError, DurableEventsError, configure, ulid } from '../src/index.js';
+import { AggregateRoot, ConcurrencyError, ConsumerError, DurableEventsError, setupDurableEvents, ulid } from '../src/index.js';
 import NoteAggregateRoot from './fixtures/aggregates/NoteAggregateRoot.js';
 import UserAggregateRoot from './fixtures/aggregates/UserAggregateRoot.js';
 import { received } from './fixtures/consumers/RecordingConsumer.js';
@@ -17,7 +17,7 @@ class FlakyUserAggregateRoot extends UserAggregateRoot {
 const reset = () => Object.assign(new Error('Durable Object reset because its code was updated.'), { durableObjectReset: true });
 
 beforeEach(() => {
-    configure({
+    setupDurableEvents({
         events: import.meta.glob('./fixtures/events/*.js', { eager: true, import: 'default' }),
         consumers: import.meta.glob('./fixtures/consumers/*.js', { eager: true, import: 'default' }),
     });
@@ -232,7 +232,7 @@ describe('AggregateRoot', () => {
             }
         }
 
-        configure({ events: { './events/OrderPlaced.js': OrderPlaced } });
+        setupDurableEvents({ events: { './events/OrderPlaced.js': OrderPlaced } });
         const order = await OrderAggregateRoot.load(ulid());
         expect(() => order.recordThat(new OrderPlaced())).toThrow(TypeError);
         expect(order.version).toBe(0);
