@@ -116,9 +116,9 @@ describe('replay()', () => {
         expect(result).toEqual({ lastSequence: rows.at(-1).sequence, events: 3 });
 
         const expected = [
-            { aggregateType: 'UserAggregateRoot', aggregateUlid: user.ulid, version: 1, type: 'UserCreated', eventUlid: rows[0].event_ulid },
-            { aggregateType: 'TaskListAggregateRoot', aggregateUlid: list.ulid, version: 1, type: 'TaskAdded', eventUlid: rows[1].event_ulid },
-            { aggregateType: 'UserAggregateRoot', aggregateUlid: user.ulid, version: 2, type: 'UserMarkedActive', eventUlid: rows[2].event_ulid },
+            { aggregateType: 'UserAggregateRoot', aggregateUlid: user.ulid, version: 1, type: 'UserCreated', eventUlid: rows[0].event_ulid, store: name, custom: {} },
+            { aggregateType: 'TaskListAggregateRoot', aggregateUlid: list.ulid, version: 1, type: 'TaskAdded', eventUlid: rows[1].event_ulid, store: name, custom: {} },
+            { aggregateType: 'UserAggregateRoot', aggregateUlid: user.ulid, version: 2, type: 'UserMarkedActive', eventUlid: rows[2].event_ulid, store: name, custom: {} },
         ];
 
         expect(metas.map(({ createdAt, ...meta }) => meta)).toEqual(expected);

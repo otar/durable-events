@@ -11,6 +11,7 @@ const EVENTS_TABLE = `
         schema_version INTEGER NOT NULL DEFAULT 1,
         payload        TEXT    NOT NULL,
         created_at     TEXT    NOT NULL,
+        metadata       TEXT,
         UNIQUE (aggregate_ulid, version)
     )
 `;
@@ -34,7 +35,7 @@ const FORGOTTEN_TABLE = `
     ) WITHOUT ROWID
 `;
 
-const COLUMNS = 'event_ulid, aggregate_type, version, type, schema_version, payload, created_at';
+const COLUMNS = 'event_ulid, aggregate_type, version, type, schema_version, payload, created_at, metadata';
 
 // One RPC result can have a maximum of 32 MiB. A page stays far below it.
 const PAGE_BYTES = 16 * 1024 * 1024;
@@ -129,7 +130,7 @@ export class EventStore extends DurableObject {
 
             for (const event of events.slice(first)) {
                 sql.exec(
-                    'INSERT INTO events (event_ulid, aggregate_type, aggregate_ulid, version, type, schema_version, payload, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+                    'INSERT INTO events (event_ulid, aggregate_type, aggregate_ulid, version, type, schema_version, payload, created_at, metadata) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
                     event.eventUlid,
                     aggregateType,
                     aggregateUlid,
@@ -139,6 +140,8 @@ export class EventStore extends DurableObject {
                     event.schemaVersion ?? 1,
                     event.payload,
                     event.createdAt,
+                    // A caller of version 0.3 or earlier sends no metadata.
+                    event.metadata ?? null,
                 );
             }
 
@@ -278,7 +281,7 @@ export class EventStore extends DurableObject {
     }
 
     /**
-     * Erases the payloads of all events of an aggregate. The versions stay, thus the aggregate cannot start again.
+     * Erases the payloads and the metadata of all events of an aggregate. The versions stay, thus the aggregate cannot start again.
      * With aggregateTypes, the stored aggregate type must be one of these names.
      * activeLease is the token of a delivery that runs now. That delivery stops at its next ack().
      */
@@ -294,7 +297,7 @@ export class EventStore extends DurableObject {
             }
 
             const { count } = sql.exec('SELECT COUNT(*) AS count FROM events WHERE aggregate_ulid = ?', aggregateUlid).one();
-            sql.exec("UPDATE events SET payload = '{}' WHERE aggregate_ulid = ?", aggregateUlid);
+            sql.exec("UPDATE events SET payload = '{}', metadata = NULL WHERE aggregate_ulid = ?", aggregateUlid);
             sql.exec('INSERT OR IGNORE INTO forgotten (aggregate_ulid, forgotten_at) VALUES (?, ?)', aggregateUlid, new Date().toISOString());
 
             return { forgotten: true, events: count, activeLease: this.#forgetDelivery(aggregateUlid) };
@@ -416,9 +419,18 @@ export class EventStore extends DurableObject {
             }
 
             sql.exec(EVENTS_TABLE);
-        } else if (!sql.exec('PRAGMA table_info(events)').toArray().some((column) => column.name === 'schema_version')) {
+        } else {
+            const columns = new Set(sql.exec('PRAGMA table_info(events)').toArray().map(({ name }) => name));
+
             // A table of version 0.1 has no schema_version column. Its events have schema version 1.
-            sql.exec('ALTER TABLE events ADD COLUMN schema_version INTEGER NOT NULL DEFAULT 1');
+            if (!columns.has('schema_version')) {
+                sql.exec('ALTER TABLE events ADD COLUMN schema_version INTEGER NOT NULL DEFAULT 1');
+            }
+
+            // A table of version 0.3 or earlier has no metadata column. Its events have no metadata.
+            if (!columns.has('metadata')) {
+                sql.exec('ALTER TABLE events ADD COLUMN metadata TEXT');
+            }
         }
 
         // Version 0.2 has no deliveries table. Without a row, all its events count as delivered.
@@ -446,7 +458,7 @@ function page(cursor, limit = Infinity) {
 
     for (const row of cursor) {
         // RPC can send a string as UTF-16: 2 bytes for each character. 1 KB is for the other columns.
-        bytes += 2 * row.payload.length + 1024;
+        bytes += 2 * (row.payload.length + (row.metadata?.length ?? 0)) + 1024;
 
         if (rows.length > 0 && (bytes > PAGE_BYTES || rows.length >= limit)) {
             return { rows, complete: false };
@@ -477,6 +489,10 @@ function checkBatch(expectedVersion, events) {
             if (typeof event[key] !== 'string') {
                 throw new TypeError(`durable-events: event ${index} of the batch has no ${key} string.`);
             }
+        }
+
+        if (event.metadata !== undefined && event.metadata !== null && typeof event.metadata !== 'string') {
+            throw new TypeError(`durable-events: event ${index} of the batch has metadata that is not a string or null.`);
         }
 
         if (event.schemaVersion !== undefined && !(Number.isInteger(event.schemaVersion) && event.schemaVersion >= 1)) {

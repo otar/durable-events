@@ -7,10 +7,14 @@ export interface EventMeta {
     readonly type: string;
     readonly aggregateType: string;
     readonly aggregateUlid: string;
+    /** The name of the event store instance: 'global', the name of store() or storeName, or the ULID for 'per-aggregate'. */
+    readonly store: string;
     /** The version of the aggregate after this event. The first event has version 1. */
     readonly version: number;
     /** An ISO 8601 time. */
     readonly createdAt: string;
+    /** The metadata of withMetadata(), for example the actor or the request ID. An empty object if there is none. */
+    readonly custom: Readonly<Record<string, unknown>>;
 }
 
 /** An event as the aggregate and the consumers get it: a frozen copy with `meta`. */
@@ -45,14 +49,21 @@ export class AggregateRoot {
     static load<T extends AggregateRoot>(this: new () => T, aggregateUlid: string): Promise<T>;
 
     /**
+     * Returns the stored events of an aggregate as a frozen array, in version order, after the upcasters.
+     * For an unknown ULID, it returns an empty array.
+     */
+    static history(aggregateUlid: string, options?: HistoryOptions): Promise<readonly Recorded[]>;
+
+    /**
      * Returns a new, empty aggregate, without a call to the event store. If the ULID has events already,
      * save() throws a ConcurrencyError.
      */
     static start<T extends AggregateRoot>(this: new () => T, aggregateUlid?: string): T;
 
     /**
-     * For tests: returns an aggregate with the given events applied, without the event store.
-     * The aggregate cannot save. Use unsavedEvents to see what a command records.
+     * Returns an aggregate with the given events applied, without the event store, for example in a test.
+     * The events get the versions 1, 2, and more. An event from the library, for example from history(),
+     * keeps its eventUlid, store, createdAt, and custom metadata. The aggregate cannot save.
      */
     static fromHistory<T extends AggregateRoot>(this: new () => T, aggregateUlid: string, events: readonly object[]): T;
 
@@ -84,6 +95,12 @@ export class AggregateRoot {
     applyEvents(event: Recorded): void;
 
     /**
+     * Adds metadata to each later event of this object, as event.meta.custom. A second call adds its keys,
+     * and a key replaces the same key of an earlier call. The values must be JSON values.
+     */
+    withMetadata(metadata: Record<string, unknown>): this;
+
+    /**
      * Adds the metadata to a copy of the event, applies the copy, and adds it to the new events.
      * The event object of your code does not change.
      */
@@ -96,9 +113,17 @@ export class AggregateRoot {
 /** The methods of AggregateRoot.store(name): the same operations on a named event store. */
 export interface AggregateStore<T extends AggregateRoot> {
     load(aggregateUlid: string): Promise<T>;
+    history(aggregateUlid: string, options?: HistoryOptions): Promise<readonly Recorded[]>;
     start(aggregateUlid?: string): T;
     forget(aggregateUlid: string): Promise<number>;
     redeliver(aggregateUlid: string): Promise<number>;
+}
+
+export interface HistoryOptions {
+    /** Give only the events after this version. The default is 0. */
+    after?: number;
+    /** Give only the events up to this version. The default is the last version. */
+    until?: number;
 }
 
 /**
@@ -270,6 +295,8 @@ export interface StoredEvent {
     /** JSON text. */
     payload: string;
     created_at: string;
+    /** JSON text of meta.custom, or null if there is none. */
+    metadata: string | null;
 }
 
 /** A row of readAll(): with the sequence number and the aggregate. */
@@ -285,6 +312,8 @@ export interface AppendEvent {
     schemaVersion?: number;
     /** JSON text. */
     payload: string;
+    /** JSON text of meta.custom, or null if there is none. */
+    metadata?: string | null;
     createdAt: string;
 }
 
@@ -339,7 +368,7 @@ export class EventStore<Env = unknown> extends DurableObject<Env> {
     readAll(afterSequence?: number, limit?: number): { rows: StoredEventWithSequence[]; complete: boolean };
 
     /**
-     * Erases the payloads of all events of an aggregate. The versions stay.
+     * Erases the payloads and the metadata of all events of an aggregate. The versions stay.
      * activeLease is the token of a delivery that runs now. That delivery stops at its next ack().
      */
     forget(aggregateUlid: string, aggregateTypes?: string[]):
@@ -352,6 +381,30 @@ export class EventStore<Env = unknown> extends DurableObject<Env> {
     /** Returns the size of the database in bytes, the last sequence number, and the aggregates with events to deliver. */
     stats(): { databaseSize: number; lastSequence: number; pendingDeliveries: number };
 }
+
+/** The meta values of testEvent(). The type always comes from the class of the event. */
+export interface TestEventMeta {
+    /** The default is a new ULID. */
+    eventUlid?: string;
+    /** The default is 'TestAggregateRoot'. */
+    aggregateType?: string;
+    /** The default is a new ULID. */
+    aggregateUlid?: string;
+    /** The default is 'global'. */
+    store?: string;
+    /** The default is 1. */
+    version?: number;
+    /** The default is the current time. */
+    createdAt?: string;
+    /** The default is an empty object. */
+    custom?: Record<string, unknown>;
+}
+
+/**
+ * For tests: returns the frozen copy of an event with meta, the same as a consumer gets it.
+ * Production code records events with recordThat().
+ */
+export function testEvent<E extends object>(event: E, meta?: TestEventMeta): Recorded<E>;
 
 /** Makes a new ULID: 10 characters of time, then 16 random characters. */
 export function ulid(): string;

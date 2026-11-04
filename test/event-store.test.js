@@ -46,6 +46,7 @@ describe('append()', () => {
         ['no payload', 0, () => [{ ...userEvent(1), payload: undefined }]],
         ['no createdAt', 0, () => [{ ...userEvent(1), createdAt: undefined }]],
         ['a payload that is not a string', 0, () => [{ ...userEvent(1), payload: {} }]],
+        ['metadata that is not a string', 0, () => [{ ...userEvent(1), metadata: { actorUlid: 'actor-1' } }]],
     ];
 
     it.each(invalid)('rejects %s with a TypeError, and stores nothing', async (description, expectedVersion, makeBatch) => {
