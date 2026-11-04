@@ -7,6 +7,8 @@
 > - The consumers run in consumer-major order.
 > - Apply what you store: `recordThat()` applies a frozen copy, made from the JSON payload.
 >
+> After version 0.3.0, `configure()` has the new name `setupDurableEvents()`. This file keeps the old name.
+>
 > [CHANGELOG.md](../CHANGELOG.md) lists all changes. Section 13 lists the statements of this plan that version 0.3.0 changed.
 
 Status: approved. Version 0.3.0 of the library in `src/` implements this plan, with the changes of section 13. Section 12 shows the decisions, and section 13 shows what is implemented.

@@ -1,6 +1,6 @@
 import { env } from 'cloudflare:workers';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { AggregateRoot, ConcurrencyError, DurableEventsError, EventConsumer, configure, ulid } from '../src/index.js';
+import { AggregateRoot, ConcurrencyError, DurableEventsError, EventConsumer, setupDurableEvents, ulid } from '../src/index.js';
 import NoteAggregateRoot from './fixtures/aggregates/NoteAggregateRoot.js';
 import UserAggregateRoot from './fixtures/aggregates/UserAggregateRoot.js';
 import { received } from './fixtures/consumers/RecordingConsumer.js';
@@ -11,7 +11,7 @@ import { storedEvent } from './helpers.js';
 const eventGlob = () => import.meta.glob('./fixtures/events/*.js', { eager: true, import: 'default' });
 
 beforeEach(() => {
-    configure({
+    setupDurableEvents({
         events: eventGlob(),
         consumers: import.meta.glob('./fixtures/consumers/*.js', { eager: true, import: 'default' }),
     });
@@ -449,15 +449,15 @@ describe('error codes', () => {
     });
 });
 
-describe('configure()', () => {
+describe('setupDurableEvents()', () => {
     it('checks that the build tool kept the class names', () => {
         Object.defineProperty(EventConsumer, 'name', { value: 'x', configurable: true });
 
         try {
-            expect(() => configure({ events: eventGlob() })).toThrow('the build tool changed the class names');
+            expect(() => setupDurableEvents({ events: eventGlob() })).toThrow('the build tool changed the class names');
 
             try {
-                configure({ events: eventGlob() });
+                setupDurableEvents({ events: eventGlob() });
             } catch (error) {
                 expect(error).toBeInstanceOf(DurableEventsError);
                 expect(error.code).toBe('USAGE');
@@ -466,13 +466,13 @@ describe('configure()', () => {
             Object.defineProperty(EventConsumer, 'name', { value: 'EventConsumer', configurable: true });
         }
 
-        expect(() => configure({ events: eventGlob() })).not.toThrow();
+        expect(() => setupDurableEvents({ events: eventGlob() })).not.toThrow();
     });
 });
 
 describe('save() without a Vite glob', () => {
     it('throws for an event of a look-alike class, and stores nothing', async () => {
-        configure({ events: (name) => import(`./fixtures/events/${name}.js`) });
+        setupDurableEvents({ events: (name) => import(`./fixtures/events/${name}.js`) });
 
         // Another class with the name of an event class from the events folder.
         const Alike = { UserCreated: class UserCreated {} }.UserCreated;
@@ -491,7 +491,7 @@ describe('save() without a Vite glob', () => {
 
 describe('save() without a Vite glob, for a class that the events function cannot import', () => {
     it('throws USAGE, because the error is in the code and not in the stored data', async () => {
-        configure({ events: (name) => import(`./fixtures/events/${name}.js`) });
+        setupDurableEvents({ events: (name) => import(`./fixtures/events/${name}.js`) });
 
         class Unlisted {}
 

@@ -32,6 +32,75 @@ Requirements: SQLite-backed Durable Objects, and a Workers runtime with `getByNa
 
 Your `package.json` must have `"type": "module"`. Vite finds the event and consumer files, thus you keep no lists. For a project without Vite, see [Without Vite](#without-vite).
 
+## Quick start
+
+After [Install](#install), a new project needs three files. The Worker entry, `src/index.js`, calls `setupDurableEvents()` and exports the `EventStore` class.
+
+`wrangler.jsonc`:
+
+```jsonc
+{
+    "name": "my-app",
+    "main": "src/index.js",
+    "compatibility_date": "2026-11-01",
+    "durable_objects": {
+        "bindings": [{ "name": "EVENT_STORE", "class_name": "EventStore" }]
+    },
+    "migrations": [{ "tag": "v1", "new_sqlite_classes": ["EventStore"] }]
+}
+```
+
+`vite.config.js`:
+
+```js
+import { cloudflare } from '@cloudflare/vite-plugin';
+import { defineConfig } from 'vite';
+
+export default defineConfig({
+    plugins: [cloudflare()],
+    build: {
+        // The class names are the event names in the event store.
+        // This option keeps them, also if you minify.
+        rolldownOptions: { output: { keepNames: true } },
+    },
+});
+```
+
+`src/index.js`:
+
+```js
+import { setupDurableEvents } from 'durable-events';
+
+setupDurableEvents({
+    events: import.meta.glob('./events/*.js', { eager: true, import: 'default' }),
+    consumers: import.meta.glob('./consumers/*.js', { eager: true, import: 'default' }),
+});
+
+// The Durable Object class of the event store.
+export { EventStore } from 'durable-events';
+
+export default {
+    async fetch(request) {
+        // Your request handler, as in Use.
+        return new Response('OK');
+    },
+};
+```
+
+Then do these steps:
+
+1. Add the event classes to `src/events/` (see [Events](#events)).
+2. Add the aggregate classes to `src/aggregates/` (see [Aggregates](#aggregates)).
+3. If you need consumers, add the consumer classes to `src/consumers/` (see [Consumers](#consumers)). Without this folder, there are no consumers.
+4. If a consumer uses D1, add the D1 database to `wrangler.jsonc`, as in [Setup](#setup). The example consumer `UserProjection` uses D1.
+5. Run `npx vite dev`.
+
+A consumer that you add later does not get the earlier events. `replay()` gives these events to the consumer (see [Replay](#replay)).
+
+Cloudflare needs three parts for a SQLite-backed Durable Object: the binding, the migration, and the export of the class from the Worker entry. The binding and the migration are in `wrangler.jsonc`. The Workers runtime gets the class from the exports of the Worker entry. Thus these parts are in your project, not in the library.
+
+The other examples in this README put `setupDurableEvents()` in the file `src/event-sourcing.js`, and the Worker entry imports this file. In a project of this section, `src/index.js` calls `setupDurableEvents()`. Thus a test imports `src/index.js` in place of `src/event-sourcing.js` (see [Testing your aggregates](#testing-your-aggregates)).
+
 ## Setup
 
 `wrangler.jsonc` (the D1 database is for the read model of the example):
@@ -68,15 +137,15 @@ export default defineConfig({
 `src/event-sourcing.js`:
 
 ```js
-import { configure } from 'durable-events';
+import { setupDurableEvents } from 'durable-events';
 
-configure({
+setupDurableEvents({
     events: import.meta.glob('./events/*.js', { eager: true, import: 'default' }),
     consumers: import.meta.glob('./consumers/*.js', { eager: true, import: 'default' }),
 });
 ```
 
-The options of `configure()`:
+The options of `setupDurableEvents()`:
 
 | Option | Default | Description |
 |---|---|---|
@@ -86,7 +155,7 @@ The options of `configure()`:
 | `locationHint` | None | The location of new event store instances, for example `'weur'` (see [Event store instances](#event-store-instances)). |
 | `jurisdiction` | None | The jurisdiction of the event store instances, for example `'eu'`. |
 
-`configure()` throws an error for an unknown option, for example a typo. A second call replaces all options of the first call.
+`setupDurableEvents()` throws an error for an unknown option, for example a typo. A second call replaces all options of the first call.
 
 ## Events
 
@@ -276,7 +345,7 @@ Rules for an aggregate:
 
 ## Consumers
 
-Each file in `src/consumers/` has one class that extends `EventConsumer`. The file name does not need to be the class name. `configure()` makes one instance of each consumer. Thus a consumer must not keep the state of a request.
+Each file in `src/consumers/` has one class that extends `EventConsumer`. The file name does not need to be the class name. `setupDurableEvents()` makes one instance of each consumer. Thus a consumer must not keep the state of a request.
 
 Each consumer gets the new events of all aggregates. If `handle()` has no `case` for an event, the consumer ignores the event.
 
@@ -341,7 +410,7 @@ The library delivers in consumer-major order. The first consumer gets all events
 The order of the consumers:
 
 - For an array, the order of the array.
-- For a Vite glob, the order of the file paths. `configure()` sorts the paths by character code: digits before capital letters, capital letters before small letters, and `10` before `2`.
+- For a Vite glob, the order of the file paths. `setupDurableEvents()` sorts the paths by character code: digits before capital letters, capital letters before small letters, and `10` before `2`.
 
 Thus start the file name of each consumer with a number, for example `10-UserProjection.js` and `90-WelcomeEmail.js`. Give all numbers the same count of digits. Put consumers with side effects, for example an email, after the consumers that write read models. If a consumer that is not independent fails, the later consumers do not get the batch.
 
@@ -533,14 +602,14 @@ The options of `redeliver()`:
 | Option | Default | Description |
 |---|---|---|
 | `store` | `'global'` | The name of the event store instance. |
-| `binding` | The `binding` of `configure()` | The name of the Durable Object binding, for example for a class with `static binding`. |
+| `binding` | The `binding` of `setupDurableEvents()` | The name of the Durable Object binding, for example for a class with `static binding`. |
 | `limit` | `100` | The maximum number of aggregates for one call: an integer of 1 or more. |
 
 `redeliver()` returns `{ aggregates, events, errors }`: the number of aggregates without an error, the number of delivered events, and one `{ aggregateUlid, error }` item for each aggregate with an error. An error of one aggregate does not stop the other aggregates. `redeliver()` takes only the aggregates without an active lease, the oldest first.
 
 For one aggregate, call `redeliver()` of its class. It returns the number of delivered events. If there is nothing to deliver, or if another call delivers the events now, it returns 0. If the ULID belongs to an aggregate of another class, it throws an error with the code `AGGREGATE_TYPE_MISMATCH`.
 
-`redeliver()` needs the consumers of `configure()`. Without consumers, it throws an error with the code `USAGE`, because it would mark the events as delivered.
+`redeliver()` needs the consumers of `setupDurableEvents()`. Without consumers, it throws an error with the code `USAGE`, because it would mark the events as delivered.
 
 ```js
 const delivered = await UserAggregateRoot.redeliver(userUlid);
@@ -565,9 +634,9 @@ The options of `replay()`:
 
 | Option | Default | Description |
 |---|---|---|
-| `consumers` | The consumers of `configure()`, without the consumers with `static replay = false` | The consumer classes to run. A class that is not in `configure()` is also possible. |
+| `consumers` | The consumers of `setupDurableEvents()`, without the consumers with `static replay = false` | The consumer classes to run. A class that is not in `setupDurableEvents()` is also possible. |
 | `store` | `'global'` | The name of the event store instance. `replay()` reads only this instance. |
-| `binding` | The `binding` of `configure()` | The name of the Durable Object binding. |
+| `binding` | The `binding` of `setupDurableEvents()` | The name of the Durable Object binding. |
 | `after` | `0` | `replay()` gives only the events after this sequence number. |
 | `limit` | No limit | The maximum number of events for this call. |
 
@@ -635,10 +704,10 @@ await order.place(items).save();
 
 All instances of a binding share one set of names: the names of `store()` and `storeName`, `'global'`, and the ULIDs of the `'per-aggregate'` instances. For example, `store('global')` gives the `'global'` instance. Thus start each name with a prefix, for example `tenant-`.
 
-Two options of `configure()` apply to all event store instances:
+Two options of `setupDurableEvents()` apply to all event store instances:
 
 ```js
-configure({
+setupDurableEvents({
     events: import.meta.glob('./events/*.js', { eager: true, import: 'default' }),
     consumers: import.meta.glob('./consumers/*.js', { eager: true, import: 'default' }),
     jurisdiction: 'eu',
@@ -726,11 +795,11 @@ With a jurisdiction, get the instance with `env.EVENT_STORE.jurisdiction('eu').g
 Wrangler alone cannot find files. Give the events as a function, and the consumers as an array:
 
 ```js
-import { configure } from 'durable-events';
+import { setupDurableEvents } from 'durable-events';
 import UserProjection from './consumers/10-UserProjection.js';
 import WelcomeEmail from './consumers/90-WelcomeEmail.js';
 
-configure({
+setupDurableEvents({
     events: (name) => import(`./events/${name}.js`),
     consumers: [UserProjection, WelcomeEmail],
 });
@@ -772,7 +841,7 @@ it('records no event for a user that is active already', () => {
 });
 ```
 
-`fromHistory()` needs `configure()`. Thus the test imports `src/event-sourcing.js`. An aggregate from `fromHistory()` cannot save.
+`fromHistory()` needs `setupDurableEvents()`. Thus the test imports `src/event-sourcing.js`. An aggregate from `fromHistory()` cannot save.
 
 The library imports `cloudflare:workers`. Thus the tests run in the Workers runtime, with `@cloudflare/vitest-plugin`. The tests of this library use the same setup (`vitest.config.js` and `test/wrangler.jsonc`):
 

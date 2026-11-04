@@ -2,6 +2,20 @@
 
 This file lists the changes of each version. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Before version 1.0, a minor version can have breaking changes. **Breaking** marks them.
 
+## [Unreleased]
+
+### Changed
+
+- **Breaking**: `configure()` has the new name `setupDurableEvents()`. The type `ConfigureOptions` has the new name `SetupDurableEventsOptions`. The library does not export the old names.
+- The error messages use the name `setupDurableEvents()`.
+
+### Upgrade from 0.3 to 0.4
+
+1. In your imports and calls, replace `configure` with `setupDurableEvents`.
+2. In TypeScript, replace `ConfigureOptions` with `SetupDurableEventsOptions`.
+
+The options and the behavior of the function do not change.
+
 ## [0.3.0] - 2026-11-03
 
 ### Added
@@ -119,6 +133,7 @@ The event store adds the column `schema_version` itself. The events of version 0
 - A retry of `append()` after a lost response does not store the events two times.
 - One `save()` at a time for one aggregate object. An event that `recordThat()` adds during `save()` stays for the next `save()`.
 
+[Unreleased]: https://github.com/otar/durable-events/compare/v0.3.0...HEAD
 [0.3.0]: https://github.com/otar/durable-events/compare/a583443...v0.3.0
 [0.2.0]: https://github.com/otar/durable-events/compare/4664d85...a583443
 [0.1.0]: https://github.com/otar/durable-events/commits/4664d85

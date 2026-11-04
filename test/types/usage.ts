@@ -5,10 +5,10 @@ import {
     DurableEventsError,
     EventConsumer,
     EventStore,
-    configure,
     isUlid,
     redeliver,
     replay,
+    setupDurableEvents,
     ulid,
 } from '../../src/index.js';
 import type { Recorded } from '../../src/index.js';
@@ -73,11 +73,11 @@ class BatchProjection extends EventConsumer {
 
 export class Store extends EventStore {}
 
-configure({ events: {}, consumers: [ProfileProjection, BatchProjection], binding: 'EVENT_STORE' });
-configure({ events: (name: string) => import(`./${name}.js`), consumers: {}, locationHint: 'weur', jurisdiction: 'eu' });
+setupDurableEvents({ events: {}, consumers: [ProfileProjection, BatchProjection], binding: 'EVENT_STORE' });
+setupDurableEvents({ events: (name: string) => import(`./${name}.js`), consumers: {}, locationHint: 'weur', jurisdiction: 'eu' });
 
 // @ts-expect-error unknown option
-configure({ events: {}, unknown: true });
+setupDurableEvents({ events: {}, unknown: true });
 
 export async function run(id: string): Promise<void> {
     const user: UserAggregateRoot = await UserAggregateRoot.load(id);

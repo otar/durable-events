@@ -32,7 +32,7 @@ export class AggregateRoot {
     /** The name of one event store instance for all aggregates of this class. It replaces defaultStore. */
     static storeName: string | undefined;
 
-    /** Name of the Durable Object binding. The default comes from configure(). */
+    /** Name of the Durable Object binding. The default comes from setupDurableEvents(). */
     static binding: string | undefined;
 
     /** The earlier names of the class. Stored events with these names load as the class. */
@@ -127,7 +127,7 @@ export class EventConsumer {
     forget(aggregateUlid: string, aggregateType: string): void | Promise<void>;
 }
 
-export interface ConfigureOptions {
+export interface SetupDurableEventsOptions {
     /** A Vite glob object of the event files, or a function that imports the event file of a name. */
     events: Record<string, unknown> | ((name: string) => Promise<unknown>);
     /** An array of consumer classes, or a Vite glob object of consumer files. */
@@ -139,7 +139,7 @@ export interface ConfigureOptions {
 }
 
 /** Sets the events, the consumers, and the event store binding. Call it before you use an aggregate. */
-export function configure(options: ConfigureOptions): void;
+export function setupDurableEvents(options: SetupDurableEventsOptions): void;
 
 export interface ReplayOptions {
     /** Consumer classes to run. The default is all consumers that do not have static replay = false. */
