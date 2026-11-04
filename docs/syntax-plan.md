@@ -285,8 +285,10 @@ In `recordThat()` and in `load()`, the library adds a read-only `meta` property 
 | `meta.type` | `'UserCreated'` | Current class name of the event. For a stored event with a former class name, it is the new name. |
 | `meta.aggregateType` | `'UserAggregateRoot'` | Class name of the aggregate |
 | `meta.aggregateUlid` | `'01JBW…'` | ULID of the aggregate |
+| `meta.store` | `'global'` | Name of the event store instance (after version 0.3.0) |
 | `meta.version` | `2` | Position of the event among the events of its aggregate. The first event has version 1. |
 | `meta.createdAt` | `'2026-11-02T10:24:28.054Z'` | Time of `recordThat()`, in ISO 8601 and UTC |
+| `meta.custom` | `{ actorUlid: '01JBV…' }` | The metadata of `withMetadata()`, or an empty object (after version 0.3.0) |
 
 In Workers, the clock does not move during code that does no I/O. Thus all events of one request can have the same `createdAt`. Use `meta.version` for the order of events.
 
@@ -751,6 +753,7 @@ CREATE TABLE IF NOT EXISTS events (
     schema_version INTEGER NOT NULL DEFAULT 1, -- version of the payload shape (section 4.5)
     payload        TEXT    NOT NULL,      -- JSON
     created_at     TEXT    NOT NULL,      -- ISO 8601, UTC
+    metadata       TEXT,                  -- JSON of meta.custom, or NULL (after version 0.3.0)
     UNIQUE (aggregate_ulid, version)
 );
 ```
@@ -761,6 +764,7 @@ CREATE TABLE IF NOT EXISTS events (
 | `UNIQUE (aggregate_ulid, version)` | Makes `load()` fast: SQLite reads only the rows of one aggregate. It also stops two events with the same version. |
 | `event_ulid` | Has no index. A ULID is unique, and each index adds one written row for each event. |
 | `payload` | JSON text. SQLite JSON functions, for example `json_extract()`, can read it in a manual query. |
+| `metadata` | JSON text of `meta.custom`, apart from the payload. NULL for an event without metadata. `forget()` sets it to NULL. |
 
 ### 8.4 Durable Object class
 
@@ -827,7 +831,11 @@ Thus:
 
 ### 8.8 Schema changes in the future
 
-Durable Object SQLite does not allow `PRAGMA user_version`. The test gave `not authorized: SQLITE_AUTH`. If the schema changes in a later version of the library, a small migrations table must keep the schema version. The Cloudflare documentation recommends this.
+Durable Object SQLite does not allow `PRAGMA user_version`. The test gave `not authorized: SQLITE_AUTH`.
+
+The event store changes its tables itself, at its first call. It reads `sqlite_master` and `PRAGMA table_info(events)`. Then it adds a missing table or a missing column. Version 0.2 added the column `schema_version` in this way. Version 0.3 added the tables `deliveries` and `forgotten`. The version after 0.3.0 adds the column `metadata`.
+
+This method is sufficient while each change only adds a table or a nullable column. A change that must change existing rows needs a small migrations table that keeps the schema version. The Cloudflare documentation recommends such a table.
 
 ## 9. Library exports
 
@@ -862,8 +870,8 @@ The library gets the binding through `import { env } from 'cloudflare:workers'`.
    - Log the event ULID (`meta.eventUlid`) of each failure.
    - If its throughput is sufficient, use the default event store, `'global'`. Then a small replay function is easy to add later. With `'per-aggregate'`, a replay needs the list of object IDs from the Cloudflare REST API (section 8.2).
 5. **Personal data.** Events are permanent. You cannot delete an email address from an event. Put as little personal data in events as you can.
-6. **Tests.** For a unit test of an aggregate, `fromHistory()` and `unsavedEvents` need no event store (version 0.3.0). For integration tests, use the Cloudflare Vitest integration (`@cloudflare/vitest-plugin`).
-7. **Custom metadata.** An audit trail often needs the user that started the action, or a request ID. A possible later addition: `recordThat(event, { actorUlid })`. The library then stores the value in `event.meta.custom`.
+6. **Tests.** For a unit test of an aggregate, `fromHistory()` and `unsavedEvents` need no event store (version 0.3.0). For a unit test of a consumer, `testEvent()` makes the events (after version 0.3.0). For integration tests, use the Cloudflare Vitest integration (`@cloudflare/vitest-plugin`).
+7. **Custom metadata.** An audit trail often needs the user that started the action, or a request ID. After version 0.3.0, `withMetadata({ actorUlid })` on the aggregate object adds such values to each later event, in `event.meta.custom`. The plan had `recordThat(event, { actorUlid })`. It was not selected: domain data belongs in the payload, and one entry point is sufficient.
 8. **Large aggregates.** `load()` reads the events in pages (section 8.7). Thus the limits for one aggregate are 10 GB of storage, and the time and memory of the Worker to apply all events. There are no snapshots. Thus design each aggregate with a limited life, for example one order, not one customer for all time.
 
 ## 11. What other libraries do
@@ -937,10 +945,17 @@ Version 0.3.0 changed these statements of the plan. The README has the current b
 - Section 10, item 4: `redeliver()` and `replay()` repair a read model.
 - Section 10, item 5: `forget()` erases the payloads of an aggregate.
 
+Implemented after version 0.3.0 (not released):
+
+- Custom metadata: `withMetadata()` and `event.meta.custom` (section 10, item 7). The event store keeps it in the column `metadata`. `forget()` erases it with the payload.
+- `history(ulid, { after, until })`: the stored events of one aggregate. The RPC method `load()` had the argument `untilVersion` already.
+- `event.meta.store`: the name of the event store instance.
+- `testEvent()`, and `fromHistory()` with events from the library. With the events of `history()`, `fromHistory()` gives the state at an earlier version.
+
 Not implemented:
 
-- An in-memory store for tests (section 8.1, item 3). For a unit test of an aggregate, `fromHistory()` needs no event store.
-- Snapshots, and custom metadata (section 10, item 7).
+- An in-memory store for tests (section 8.1, item 3). For a unit test of an aggregate, `fromHistory()` needs no event store. For a consumer, `testEvent()` makes the events.
+- Snapshots.
 
 ## 14. How this plan was tested
 

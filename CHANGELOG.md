@@ -2,6 +2,31 @@
 
 This file lists the changes of each version. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Before version 1.0, a minor version can have breaking changes. **Breaking** marks them.
 
+## [Unreleased]
+
+### Added
+
+- `withMetadata(metadata)` on an aggregate, and `event.meta.custom`. Metadata is data about a command, for example the actor or the request ID. `withMetadata()` adds it to each later event of the aggregate object. The event store keeps it apart from the payload, in the new column `metadata` of the `events` table.
+- `AggregateRoot.history(ulid, { after, until })`, and `history()` of `store(name)`. They return the stored events of one aggregate as a frozen array, after the upcasters.
+- `event.meta.store`: the name of the event store instance of the event.
+- `testEvent(event, meta)`: for tests, an event with `meta`, the same as a consumer gets it.
+- `fromHistory()` accepts events from the library: from `testEvent()`, `history()`, or `unsavedEvents`. Such an event keeps its `eventUlid`, `store`, `createdAt`, and `custom`. Thus `fromHistory()` with the events of `history()` gives the state at an earlier version.
+
+### Changed
+
+- **Breaking**: `event.meta` has the new properties `store` and `custom`. A test that compares all of `event.meta` with `toEqual()` must include them.
+- **Breaking**: `load()` and `start()` throw an error for a field of an aggregate with the name `withMetadata`.
+- `forget()` also erases the metadata of the events.
+- The limit of 1,900,000 bytes is for the payload and the metadata of one event together.
+- The RPC method `append()` of the event store accepts `metadata` for each event. The rows of `load()`, `ack()`, `claim()`, and `readAll()` have the column `metadata`.
+
+### Upgrade
+
+1. Rename each field of your aggregates with the name `withMetadata`.
+2. Deploy the new version to 100% at once, not as a gradual deployment. During a gradual deployment, a Worker of the new version can call an event store that still runs the old code. That event store ignores the metadata, and the metadata of these events is lost without an error.
+
+The event store adds the column `metadata` itself, at its first call. Thus no new migration is necessary. The older events have an empty object in `event.meta.custom`.
+
 ## [0.3.0] - 2026-11-03
 
 ### Added
@@ -119,6 +144,7 @@ The event store adds the column `schema_version` itself. The events of version 0
 - A retry of `append()` after a lost response does not store the events two times.
 - One `save()` at a time for one aggregate object. An event that `recordThat()` adds during `save()` stays for the next `save()`.
 
+[Unreleased]: https://github.com/otar/durable-events/compare/v0.3.0...HEAD
 [0.3.0]: https://github.com/otar/durable-events/compare/a583443...v0.3.0
 [0.2.0]: https://github.com/otar/durable-events/compare/4664d85...a583443
 [0.1.0]: https://github.com/otar/durable-events/commits/4664d85
