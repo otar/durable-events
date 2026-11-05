@@ -276,55 +276,6 @@ describe('meta.custom after the save()', () => {
     }, 30_000);
 });
 
-describe('an events table without the metadata column', () => {
-    // The events table of version 0.3.
-    const OLD_EVENTS_TABLE = `
-        CREATE TABLE events (
-            sequence       INTEGER PRIMARY KEY,
-            event_ulid     TEXT    NOT NULL,
-            aggregate_type TEXT    NOT NULL,
-            aggregate_ulid TEXT    NOT NULL,
-            version        INTEGER NOT NULL,
-            type           TEXT    NOT NULL,
-            schema_version INTEGER NOT NULL DEFAULT 1,
-            payload        TEXT    NOT NULL,
-            created_at     TEXT    NOT NULL,
-            UNIQUE (aggregate_ulid, version)
-        )
-    `;
-
-    it('adds the column, gives the old events empty metadata, and stores new metadata', async () => {
-        const name = newStore();
-        const userUlid = ulid();
-
-        await runInDurableObject(stub(name), (instance, state) => {
-            state.storage.sql.exec(OLD_EVENTS_TABLE);
-            state.storage.sql.exec(
-                'INSERT INTO events (event_ulid, aggregate_type, aggregate_ulid, version, type, schema_version, payload, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-                ulid(),
-                'UserAggregateRoot',
-                userUlid,
-                1,
-                'UserCreated',
-                1,
-                JSON.stringify({ email: 'otar@example.com', passwordHash: 'hash' }),
-                new Date().toISOString(),
-            );
-        });
-
-        const users = UserAggregateRoot.store(name);
-        const user = await users.load(userUlid);
-        expect(user.history[0].meta.custom).toEqual({});
-
-        const columns = await runInDurableObject(stub(name), (instance, state) =>
-            state.storage.sql.exec('PRAGMA table_info(events)').toArray().map((column) => column.name));
-        expect(columns).toContain('metadata');
-
-        await user.withMetadata({ actorUlid: 'actor-1' }).markActive().save();
-        expect((await users.load(userUlid)).history.map((event) => event.meta.custom)).toEqual([{}, { actorUlid: 'actor-1' }]);
-    });
-});
-
 describe('meta.store', () => {
     it('names the event store instance in recordThat(), in the delivery, and in load()', async () => {
         const name = newStore();

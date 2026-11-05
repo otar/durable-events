@@ -32,6 +32,53 @@ afterEach(() => {
     delete env.FLAKY_STORE;
 });
 
+describe('A reactor that makes a new aggregate (README: Retries and duplicates)', () => {
+    it('makes one aggregate with the ULID of the event, also when the delivery gives the event again', async () => {
+        let failing = true;
+        const runs = [];
+
+        class WelcomeReactor extends EventConsumer {
+            async handle(event) {
+                if (!(event instanceof UserCreated)) {
+                    return;
+                }
+
+                try {
+                    await NoteAggregateRoot.start(event.meta.eventUlid).add('Welcome').save();
+                    runs.push('made');
+                } catch (error) {
+                    if (!(error instanceof ConcurrencyError)) {
+                        throw error;
+                    }
+
+                    runs.push('made already');
+                }
+            }
+        }
+
+        // Runs after the reactor. Its error makes the delivery give UserCreated again.
+        class Gate extends EventConsumer {
+            handle(event) {
+                if (failing && event instanceof UserCreated) {
+                    throw new Error('The gate is closed.');
+                }
+            }
+        }
+
+        setupDurableEvents({ events, consumers: [WelcomeReactor, Gate] });
+        const user = UserAggregateRoot.start();
+
+        await expect(user.create('otar@example.com', 'hash').save()).rejects.toBeInstanceOf(ConsumerError);
+
+        failing = false;
+        expect(await UserAggregateRoot.redeliver(user.ulid)).toBe(1);
+
+        const [created] = await UserAggregateRoot.history(user.ulid);
+        expect(runs).toEqual(['made', 'made already']);
+        expect((await NoteAggregateRoot.history(created.meta.eventUlid)).map((event) => event.text)).toEqual(['Welcome']);
+    });
+});
+
 describe('Delivery order', () => {
     it('gives the events of a reactor save() after the event that started it', async () => {
         class ActivationReactor extends EventConsumer {
@@ -136,60 +183,6 @@ describe('Delivery order', () => {
         // The ConcurrencyError freed the lease of the first object.
         expect(await FlakyUserAggregateRoot.redeliver(user.ulid)).toBe(2);
         expect(seen).toEqual(['Projection UserCreated@1', 'Projection UserMarkedActive@2']);
-    });
-});
-
-describe('Deployment', () => {
-    it('delivers the events without a lease when the event store still runs the code of version 0.2', async () => {
-        // An event store of version 0.2 ignores the token, and its result has no delivery field.
-        env.FLAKY_STORE = {
-            getByName(name) {
-                const stub = env.EVENT_STORE.getByName(name);
-
-                return {
-                    load: (...args) => stub.load(...args),
-                    async append(aggregateType, aggregateUlid, expectedVersion, events) {
-                        const { stored, lastVersion } = await stub.append(aggregateType, aggregateUlid, expectedVersion, events);
-                        return { stored, lastVersion };
-                    },
-                };
-            },
-        };
-
-        const user = FlakyUserAggregateRoot.start();
-        await user.create('otar@example.com', 'hash').markActive().save();
-        expect(seen).toEqual(['Projection UserCreated@1', 'Projection UserMarkedActive@2']);
-        expect((await deliveryRows('global')).filter((row) => row.aggregate_ulid === user.ulid)).toEqual([]);
-    });
-
-    it('delivers a batch that the first try stored without a token', async () => {
-        let tries = 0;
-
-        // Try 1 reaches an event store that still runs version 0.2: it stores the batch without a token, and then
-        // the Durable Object resets for the code update. Try 2 reaches the event store of version 0.3.
-        env.FLAKY_STORE = {
-            getByName(name) {
-                const stub = env.EVENT_STORE.getByName(name);
-
-                return {
-                    ack: (...args) => stub.ack(...args),
-                    async append(aggregateType, aggregateUlid, expectedVersion, batch, options) {
-                        tries++;
-
-                        if (tries === 1) {
-                            await stub.append(aggregateType, aggregateUlid, expectedVersion, batch);
-                            throw Object.assign(new Error('Durable Object reset because its code was updated.'), { durableObjectReset: true });
-                        }
-
-                        return stub.append(aggregateType, aggregateUlid, expectedVersion, batch, options);
-                    },
-                };
-            },
-        };
-
-        await FlakyUserAggregateRoot.start().create('otar@example.com', 'hash').save();
-        expect(tries).toBe(2);
-        expect(seen).toEqual(['Projection UserCreated@1']);
     });
 });
 
@@ -419,6 +412,10 @@ describe('Recovery', () => {
         // Only the aggregate with the consumer error has events to deliver.
         expect((await instance.undelivered()).map(({ aggregateUlid }) => aggregateUlid)).toEqual([bad]);
         await expect(redeliver({ store, typo: true })).rejects.toThrow('redeliver() has no option "typo"');
+
+        for (const value of [null, '', 123]) {
+            await expect(redeliver({ store: value })).rejects.toThrow('redeliver() needs "store" as a string that is not empty');
+        }
     });
 });
 

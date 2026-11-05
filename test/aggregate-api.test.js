@@ -263,16 +263,6 @@ describe('class checks', () => {
         await caught(() => Anonymous.start(), 'USAGE');
     });
 
-    it('explains the rename of "static store" from version 0.1', async () => {
-        class OldStyle extends AggregateRoot {
-            static store = 'per-aggregate';
-        }
-
-        const error = await caught(() => OldStyle.load(ulid()), 'USAGE');
-        expect(error.message).toContain('renamed "static store" to "static defaultStore"');
-        expect(error.message).toContain('OldStyle.store');
-    });
-
     it('throws for a defaultStore that is not known', async () => {
         class Odd extends UserAggregateRoot {
             static defaultStore = 'everywhere';

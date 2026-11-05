@@ -59,7 +59,7 @@ export function faultyBinding({ method, error, failures = 1, afterStore = false 
  * A row as append() gets it, for a direct call to the event store.
  */
 export function storedEvent(version, type, payload, schemaVersion = 1) {
-    return { eventUlid: ulid(), version, type, schemaVersion, payload: JSON.stringify(payload), createdAt: new Date().toISOString() };
+    return { eventUlid: ulid(), version, type, schemaVersion, payload: JSON.stringify(payload), metadata: null, createdAt: new Date().toISOString() };
 }
 
 /**

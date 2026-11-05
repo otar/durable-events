@@ -159,6 +159,10 @@ describe('AggregateRoot', () => {
         user.recordThat(event);
         expect(() => user.recordThat(event)).toThrow('this UserCreated object is recorded already');
         expect(() => user.recordThat(user.unsavedEvents[0])).toThrow('"meta" is reserved');
+
+        // An event as the prototype: the stored payload would not have the values of the prototype.
+        expect(() => user.recordThat(Object.create(new UserCreated('other@example.com', 'hash')))).toThrow('has another object as its prototype');
+        expect(() => user.recordThat(Object.create(user.unsavedEvents[0]))).toThrow('has another object as its prototype');
         expect(user.version).toBe(1);
     });
 
@@ -452,7 +456,7 @@ describe('EventStore', () => {
     it('accepts a retry of an append() after a lost response', async () => {
         const store = env.EVENT_STORE.getByName('global');
         const aggregateUlid = ulid();
-        const event = { eventUlid: ulid(), version: 1, type: 'UserCreated', schemaVersion: 1, payload: '{}', createdAt: new Date().toISOString() };
+        const event = { eventUlid: ulid(), version: 1, type: 'UserCreated', schemaVersion: 1, payload: '{}', metadata: null, createdAt: new Date().toISOString() };
 
         expect(await store.append('UserAggregateRoot', aggregateUlid, 0, [event])).toEqual({ stored: true, lastVersion: 1 });
         expect(await store.append('UserAggregateRoot', aggregateUlid, 0, [event])).toEqual({ stored: true, lastVersion: 1 });
@@ -465,7 +469,7 @@ describe('EventStore', () => {
     it('stores only the rest of a batch whose first part is stored already', async () => {
         const store = env.EVENT_STORE.getByName('global');
         const aggregateUlid = ulid();
-        const first = { eventUlid: ulid(), version: 1, type: 'UserCreated', schemaVersion: 1, payload: '{}', createdAt: new Date().toISOString() };
+        const first = { eventUlid: ulid(), version: 1, type: 'UserCreated', schemaVersion: 1, payload: '{}', metadata: null, createdAt: new Date().toISOString() };
         const second = { ...first, eventUlid: ulid(), version: 2, type: 'UserMarkedActive' };
 
         await store.append('UserAggregateRoot', aggregateUlid, 0, [first]);
@@ -476,7 +480,7 @@ describe('EventStore', () => {
     it('rejects a batch whose first part is not the stored event', async () => {
         const store = env.EVENT_STORE.getByName('global');
         const aggregateUlid = ulid();
-        const stored = { eventUlid: ulid(), version: 1, type: 'UserCreated', schemaVersion: 1, payload: '{}', createdAt: new Date().toISOString() };
+        const stored = { eventUlid: ulid(), version: 1, type: 'UserCreated', schemaVersion: 1, payload: '{}', metadata: null, createdAt: new Date().toISOString() };
         const other = { ...stored, eventUlid: ulid() };
         const second = { ...stored, eventUlid: ulid(), version: 2, type: 'UserMarkedActive' };
 
@@ -488,7 +492,7 @@ describe('EventStore', () => {
     it('compares all stored events of a batch, not only the last one', async () => {
         const store = env.EVENT_STORE.getByName('global');
         const aggregateUlid = ulid();
-        const first = { eventUlid: ulid(), version: 1, type: 'UserCreated', schemaVersion: 1, payload: '{}', createdAt: new Date().toISOString() };
+        const first = { eventUlid: ulid(), version: 1, type: 'UserCreated', schemaVersion: 1, payload: '{}', metadata: null, createdAt: new Date().toISOString() };
         const second = { ...first, eventUlid: ulid(), version: 2, type: 'UserMarkedActive' };
         const other = { ...first, eventUlid: ulid() };
 

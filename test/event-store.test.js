@@ -1,7 +1,7 @@
 import { runInDurableObject } from 'cloudflare:test';
 import { env } from 'cloudflare:workers';
 import { beforeEach, describe, expect, it } from 'vitest';
-import { EventConsumer, setupDurableEvents, ulid } from '../src/index.js';
+import { setupDurableEvents, ulid } from '../src/index.js';
 import UserAggregateRoot from './fixtures/aggregates/UserAggregateRoot.js';
 import { deliveryRows, expireLeases, storedEvent } from './helpers.js';
 
@@ -47,6 +47,8 @@ describe('append()', () => {
         ['no createdAt', 0, () => [{ ...userEvent(1), createdAt: undefined }]],
         ['a payload that is not a string', 0, () => [{ ...userEvent(1), payload: {} }]],
         ['metadata that is not a string', 0, () => [{ ...userEvent(1), metadata: { actorUlid: 'actor-1' } }]],
+        ['no schemaVersion', 0, () => [{ ...userEvent(1), schemaVersion: undefined }]],
+        ['no metadata', 0, () => [{ ...userEvent(1), metadata: undefined }]],
     ];
 
     it.each(invalid)('rejects %s with a TypeError, and stores nothing', async (description, expectedVersion, makeBatch) => {
@@ -347,77 +349,5 @@ describe('stats()', () => {
 
         await stub(name).ack(aggregateUlid, token, 2);
         expect((await stub(name).stats()).pendingDeliveries).toBe(0);
-    });
-});
-
-describe('a table of version 0.2', () => {
-    const OLD_EVENTS_TABLE = `
-        CREATE TABLE events (
-            sequence       INTEGER PRIMARY KEY,
-            event_ulid     TEXT    NOT NULL,
-            aggregate_type TEXT    NOT NULL,
-            aggregate_ulid TEXT    NOT NULL,
-            version        INTEGER NOT NULL,
-            type           TEXT    NOT NULL,
-            schema_version INTEGER NOT NULL DEFAULT 1,
-            payload        TEXT    NOT NULL,
-            created_at     TEXT    NOT NULL,
-            UNIQUE (aggregate_ulid, version)
-        )
-    `;
-
-    async function oldInstance() {
-        const name = newName();
-        const userUlid = ulid();
-
-        await runInDurableObject(stub(name), (instance, state) => {
-            state.storage.sql.exec(OLD_EVENTS_TABLE);
-            state.storage.sql.exec(
-                'INSERT INTO events (event_ulid, aggregate_type, aggregate_ulid, version, type, schema_version, payload, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-                ulid(),
-                'UserAggregateRoot',
-                userUlid,
-                1,
-                'UserCreated',
-                1,
-                JSON.stringify({ email: 'otar@example.com', passwordHash: 'hash' }),
-                new Date().toISOString(),
-            );
-        });
-
-        return { name, userUlid };
-    }
-
-    it('loads, and makes the new tables', async () => {
-        const { name, userUlid } = await oldInstance();
-
-        const user = await UserAggregateRoot.store(name).load(userUlid);
-        expect(user.email).toBe('otar@example.com');
-        expect(user.version).toBe(1);
-
-        const stats = await stub(name).stats();
-        expect(stats).toMatchObject({ lastSequence: 1, pendingDeliveries: 0 });
-    });
-
-    it('counts the old events as delivered, thus a consumer gets only the new event', async () => {
-        const { name, userUlid } = await oldInstance();
-        const seen = [];
-
-        class Projection extends EventConsumer {
-            handle(event) {
-                seen.push(`${event.meta.type}@${event.meta.version}`);
-            }
-        }
-
-        setupDurableEvents({ events, consumers: [Projection] });
-
-        const users = UserAggregateRoot.store(name);
-        const user = await users.load(userUlid);
-        await user.markActive().save();
-
-        expect(seen).toEqual(['UserMarkedActive@2']);
-        expect(await deliveryRows(name)).toEqual([]);
-        expect(await users.redeliver(userUlid)).toBe(0);
-        expect(seen).toEqual(['UserMarkedActive@2']);
     });
 });

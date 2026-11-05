@@ -1,4 +1,3 @@
-import { runInDurableObject } from 'cloudflare:test';
 import { env } from 'cloudflare:workers';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { AggregateRoot, setupDurableEvents, ulid } from '../src/index.js';
@@ -7,9 +6,9 @@ import TaskRemoved from './fixtures/events/TaskRemoved.js';
 
 const globalStore = () => env.EVENT_STORE.getByName('global');
 
-// A stored row, as an older version of the library or of an event class wrote it.
+// A stored row, as an older version of an event class wrote it.
 function storedEvent(version, type, payload, schemaVersion) {
-    return { eventUlid: ulid(), version, type, schemaVersion, payload: JSON.stringify(payload), createdAt: new Date().toISOString() };
+    return { eventUlid: ulid(), version, type, schemaVersion, payload: JSON.stringify(payload), metadata: null, createdAt: new Date().toISOString() };
 }
 
 beforeEach(() => {
@@ -145,40 +144,5 @@ describe('Former names', () => {
         }
 
         await expect(OtherListAggregateRoot.load(ulid())).rejects.toThrow('OtherListAggregateRoot.formerNames must be an array of class names');
-    });
-});
-
-describe('EventStore', () => {
-    it('accepts an append() without a schema version from a caller of version 0.1', async () => {
-        const listUlid = ulid();
-        const { schemaVersion, ...event } = storedEvent(1, 'TaskAdded', { title: 'Old' }, 1);
-        await globalStore().append('TaskListAggregateRoot', listUlid, 0, [event]);
-
-        expect((await globalStore().load(listUlid)).rows[0].schema_version).toBe(schemaVersion);
-    });
-
-    it('adds the schema_version column to a table of version 0.1', async () => {
-        const storeName = 'table-of-version-0.1';
-        const listUlid = ulid();
-
-        await runInDurableObject(env.EVENT_STORE.getByName(storeName), (instance, state) => {
-            state.storage.sql.exec(`
-                CREATE TABLE events (
-                    sequence INTEGER PRIMARY KEY, event_ulid TEXT NOT NULL, aggregate_type TEXT NOT NULL,
-                    aggregate_ulid TEXT NOT NULL, version INTEGER NOT NULL, type TEXT NOT NULL,
-                    payload TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE (aggregate_ulid, version)
-                )
-            `);
-            state.storage.sql.exec(
-                'INSERT INTO events (event_ulid, aggregate_type, aggregate_ulid, version, type, payload, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
-                ulid(), 'TaskListAggregateRoot', listUlid, 1, 'TaskAdded', JSON.stringify({ title: 'Old' }), new Date().toISOString(),
-            );
-        });
-
-        const list = await TaskListAggregateRoot.store(storeName).load(listUlid);
-        expect(list.tasks).toEqual([{ name: 'Old', priority: 'normal' }]);
-
-        await list.add('New').save();
-        expect((await TaskListAggregateRoot.store(storeName).load(listUlid)).version).toBe(2);
     });
 });

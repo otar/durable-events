@@ -1,6 +1,6 @@
 import { waitUntil } from 'cloudflare:workers';
 import { checkFormerNames, config, defaultStoreName, eventClass, eventName } from './config.js';
-import { checkOptions, deliver, deliverWithoutLease, markForgotten, redeliverAggregate, waitForDelivery } from './delivery.js';
+import { checkOptions, deliver, markForgotten, redeliverAggregate, waitForDelivery } from './delivery.js';
 import { ConcurrencyError, ConsumerError, DurableEventsError } from './errors.js';
 import { NO_METADATA, addMetadata, checkPayloadSize, isMadeEvent, makeEvent, payloadOf, rebuild, schemaVersion } from './events.js';
 import { callStore } from './store.js';
@@ -423,10 +423,6 @@ export class AggregateRoot {
                 delivered: result.delivery.delivered,
                 events,
             });
-        } else if (leased && !('delivery' in result)) {
-            // An event store of version 0.2 sends no delivery field, because it has no lease.
-            // This occurs during a deployment, when the Durable Object still runs the old code.
-            await deliverWithoutLease(events);
         }
 
         // delivery: null. Another call holds the lease of this aggregate. It also delivers these events.
@@ -543,11 +539,6 @@ function checkClass(AggregateClass) {
     if (AggregateClass.name === '' || AggregateClass.name === 'default') {
         throw usage('an aggregate class needs a name, because the name is the aggregate type in the event store. '
             + 'Write, for example, export default class UserAggregateRoot extends AggregateRoot.');
-    }
-
-    // Version 0.1 had the field "static store". In version 0.2, store() is a method, and the field hides it.
-    if (typeof AggregateClass.store !== 'function') {
-        throw usage(`${AggregateClass.name}.store is not the store() method. Version 0.2 renamed "static store" to "static defaultStore".`);
     }
 }
 

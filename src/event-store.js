@@ -84,7 +84,7 @@ export class EventStore extends DurableObject {
         checkBatch(expectedVersion, events);
         this.#tables(true);
 
-        // A caller of version 0.2 sends no token. It delivers its events itself.
+        // Without consumers, save() sends no token. Then the event store records no delivery.
         const token = options?.token;
         const sql = this.ctx.storage.sql;
 
@@ -136,12 +136,10 @@ export class EventStore extends DurableObject {
                     aggregateUlid,
                     event.version,
                     event.type,
-                    // A caller of version 0.1 sends no schema version. It has no upcasters, thus version 1 is correct.
-                    event.schemaVersion ?? 1,
+                    event.schemaVersion,
                     event.payload,
                     event.createdAt,
-                    // A caller of version 0.3 or earlier sends no metadata.
-                    event.metadata ?? null,
+                    event.metadata,
                 );
             }
 
@@ -342,7 +340,7 @@ export class EventStore extends DurableObject {
 
         if (!row) {
             // Without a row, the events before the batch are delivered. The batch itself is not: an earlier try
-            // without a token (no consumers, or an event store of version 0.2) can have stored it. If a delivery
+            // without a token (no consumers) can have stored it. If a delivery
             // got the batch already, the consumers get it again: delivery is at least once.
             sql.exec('INSERT INTO deliveries (aggregate_ulid, delivered, lease, lease_until) VALUES (?, ?, ?, ?)', aggregateUlid, expectedVersion, token, now + LEASE_MS);
             return { delivered: expectedVersion };
@@ -404,42 +402,24 @@ export class EventStore extends DurableObject {
         return this.ctx.storage.sql.exec('SELECT 1 FROM forgotten WHERE aggregate_ulid = ?', aggregateUlid).toArray().length > 0;
     }
 
-    // Makes the tables if create is true, and changes the tables of older versions. Returns false if there is no events table.
+    // Makes the three tables in one transaction if create is true. Returns false if there is no events table.
     #tables(create) {
         if (this.#ready) {
             return true;
         }
 
         const sql = this.ctx.storage.sql;
-        const tables = new Set(sql.exec("SELECT name FROM sqlite_master WHERE type = 'table'").toArray().map(({ name }) => name));
 
-        if (!tables.has('events')) {
+        if (sql.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'events'").toArray().length === 0) {
             if (!create) {
                 return false;
             }
 
-            sql.exec(EVENTS_TABLE);
-        } else {
-            const columns = new Set(sql.exec('PRAGMA table_info(events)').toArray().map(({ name }) => name));
-
-            // A table of version 0.1 has no schema_version column. Its events have schema version 1.
-            if (!columns.has('schema_version')) {
-                sql.exec('ALTER TABLE events ADD COLUMN schema_version INTEGER NOT NULL DEFAULT 1');
-            }
-
-            // A table of version 0.3 or earlier has no metadata column. Its events have no metadata.
-            if (!columns.has('metadata')) {
-                sql.exec('ALTER TABLE events ADD COLUMN metadata TEXT');
-            }
-        }
-
-        // Version 0.2 has no deliveries table. Without a row, all its events count as delivered.
-        if (!tables.has('deliveries')) {
-            sql.exec(DELIVERIES_TABLE);
-        }
-
-        if (!tables.has('forgotten')) {
-            sql.exec(FORGOTTEN_TABLE);
+            this.ctx.storage.transactionSync(() => {
+                sql.exec(EVENTS_TABLE);
+                sql.exec(DELIVERIES_TABLE);
+                sql.exec(FORGOTTEN_TABLE);
+            });
         }
 
         this.#ready = true;
@@ -491,11 +471,11 @@ function checkBatch(expectedVersion, events) {
             }
         }
 
-        if (event.metadata !== undefined && event.metadata !== null && typeof event.metadata !== 'string') {
+        if (event.metadata !== null && typeof event.metadata !== 'string') {
             throw new TypeError(`durable-events: event ${index} of the batch has metadata that is not a string or null.`);
         }
 
-        if (event.schemaVersion !== undefined && !(Number.isInteger(event.schemaVersion) && event.schemaVersion >= 1)) {
+        if (!(Number.isInteger(event.schemaVersion) && event.schemaVersion >= 1)) {
             throw new TypeError(`durable-events: event ${index} of the batch has schema version ${event.schemaVersion}. A schema version is an integer of 1 or more.`);
         }
     }

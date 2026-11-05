@@ -107,6 +107,12 @@ export function eventName(event) {
 
     const name = EventClass.name;
 
+    // For example Object.create(otherEvent): the payload values come through the prototype, and the event store
+    // would keep only the own properties. Thus load() would give another state.
+    if (Object.getPrototypeOf(event) !== EventClass.prototype) {
+        throw usage(`this ${name} object has another object as its prototype, not ${name}.prototype. Make each event with new ${name}().`);
+    }
+
     if (config.events && config.events.get(name) !== EventClass) {
         throw usage(`${name} is not an event class from the events folder.`);
     }

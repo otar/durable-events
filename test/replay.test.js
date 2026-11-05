@@ -319,6 +319,10 @@ describe('replay()', () => {
         await expect(replay({ store: newStore(), limit: 0 })).rejects.toMatchObject({ code: 'USAGE' });
         await expect(replay({ store: newStore(), limit: 1.5 })).rejects.toMatchObject({ code: 'USAGE' });
         await expect(replay(null)).rejects.toMatchObject({ code: 'USAGE' });
+
+        for (const store of [null, '', 123]) {
+            await expect(replay({ store })).rejects.toThrow('replay() needs "store" as a string that is not empty');
+        }
     });
 });
 
