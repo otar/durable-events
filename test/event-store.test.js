@@ -350,4 +350,28 @@ describe('stats()', () => {
         await stub(name).ack(aggregateUlid, token, 2);
         expect((await stub(name).stats()).pendingDeliveries).toBe(0);
     });
+
+    it('counts only the deliveries without an active lease as stopped', async () => {
+        const name = newName();
+        const token = ulid();
+        const aggregateUlid = await seed(name, 2, token);
+
+        // An active lease: the delivery runs now.
+        expect(await stub(name).stats()).toMatchObject({ pendingDeliveries: 1, stoppedDeliveries: 0 });
+
+        // The release after a failure: the delivery waits for redeliver().
+        await stub(name).ack(aggregateUlid, token, 0, true);
+        expect(await stub(name).stats()).toMatchObject({ pendingDeliveries: 1, stoppedDeliveries: 1 });
+
+        // An expired lease also counts: the Worker stopped during the delivery.
+        const other = ulid();
+        const second = await seed(name, 1, other);
+        expect((await stub(name).stats()).stoppedDeliveries).toBe(1);
+        await expireLeases(name);
+        expect((await stub(name).stats()).stoppedDeliveries).toBe(2);
+
+        // A forgotten aggregate has nothing to deliver.
+        await stub(name).forget(second);
+        expect((await stub(name).stats()).stoppedDeliveries).toBe(1);
+    });
 });

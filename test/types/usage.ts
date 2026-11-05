@@ -41,11 +41,15 @@ class UserAggregateRoot extends AggregateRoot {
         return this.recordThat(new UserRenamed(name));
     }
 
+    // switch (true) with instanceof narrows the type of each case, without a cast (README: Aggregates).
     applyEvents(event: Recorded): void {
-        switch (event.constructor) {
-            case UserRegistered:
-            case UserRenamed:
-                this.name = (event as Recorded<UserRegistered>).name;
+        switch (true) {
+            case event instanceof UserRegistered:
+                this.name = event.name;
+                break;
+
+            case event instanceof UserRenamed:
+                this.name = event.name;
                 break;
         }
     }

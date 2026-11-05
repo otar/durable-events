@@ -50,9 +50,10 @@ export class ConsumerError extends DurableEventsError {
     constructor({ consumer, event = null, events = event ? [event] : [], cause, failures = [], undelivered = [], aggregateUlid, resumeAfter, sequence }) {
         super(
             'CONSUMER_FAILED',
-            event
+            (event
                 ? `durable-events: consumer ${consumer} failed for event ${event.meta.eventUlid} (${event.meta.type}). The events are stored.`
-                : `durable-events: consumer ${consumer} failed to forget ${aggregateUlid}.`,
+                : `durable-events: consumer ${consumer} failed to forget ${aggregateUlid}.`)
+                + ` Cause: ${causeText(cause)}`,
             { cause },
         );
 
@@ -101,16 +102,38 @@ export class ConsumerError extends DurableEventsError {
 }
 
 /**
- * The metadata of an event that a log can keep: no payload.
+ * The metadata of an event that a log can keep: no payload and no custom metadata.
  */
 export function metaOf(event) {
-    const { eventUlid, type, aggregateUlid, version } = event.meta;
+    const { eventUlid, type, aggregateType, aggregateUlid, store, version } = event.meta;
 
-    return { eventUlid, type, aggregateUlid, version };
+    return { eventUlid, type, aggregateType, aggregateUlid, store, version };
+}
+
+/**
+ * Returns a value as text for an error message. Unlike a template string, it does not throw for a symbol
+ * or for an object without a prototype.
+ */
+export function textOf(value) {
+    try {
+        return String(value);
+    } catch {
+        return `a value of the type ${typeof value}`;
+    }
+}
+
+function causeText(cause) {
+    return cause instanceof Error ? `${cause.name}: ${cause.message}` : textOf(cause);
 }
 
 function describe(cause) {
-    return cause instanceof Error ? { name: cause.name, message: cause.message } : String(cause);
+    if (!(cause instanceof Error)) {
+        return textOf(cause);
+    }
+
+    return typeof cause.stack === 'string'
+        ? { name: cause.name, message: cause.message, stack: cause.stack }
+        : { name: cause.name, message: cause.message };
 }
 
 function hide(target, key, value) {

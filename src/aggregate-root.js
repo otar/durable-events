@@ -1,7 +1,7 @@
 import { waitUntil } from 'cloudflare:workers';
 import { checkFormerNames, config, defaultStoreName, eventClass, eventName } from './config.js';
 import { catchUp, checkOptions, deliver, markForgotten, redeliverAll, waitForDelivery } from './delivery.js';
-import { ConcurrencyError, ConsumerError, DurableEventsError } from './errors.js';
+import { ConcurrencyError, ConsumerError, DurableEventsError, textOf } from './errors.js';
 import { NO_METADATA, addMetadata, checkPayloadSize, isMadeEvent, makeEvent, payloadOf, rebuild, schemaVersion } from './events.js';
 import { callStore } from './store.js';
 import { isUlid, ulid } from './ulid.js';
@@ -131,7 +131,7 @@ export class AggregateRoot {
         checkClass(AggregateClass);
 
         if (!isUlid(aggregateUlid)) {
-            throw new DurableEventsError('INVALID_ULID', `durable-events: "${aggregateUlid}" is not a valid ULID.`);
+            throw new DurableEventsError('INVALID_ULID', `durable-events: "${textOf(aggregateUlid)}" is not a valid ULID.`);
         }
 
         const aggregate = new AggregateClass();
@@ -167,7 +167,7 @@ export class AggregateRoot {
 
         for (const [option, value] of [['after', after], ['until', until]]) {
             if (!Number.isSafeInteger(value) || value < 0) {
-                throw usage(`history() needs "${option}" as an integer of 0 or more, not ${value}.`);
+                throw usage(`history() needs "${option}" as an integer of 0 or more, not ${textOf(value)}.`);
             }
         }
 
@@ -453,11 +453,13 @@ export class AggregateRoot {
     }
 
     #record(event, remember) {
+        const method = remember ? 'recordThat' : 'fromHistory';
+
         if (event === null || typeof event !== 'object') {
-            throw usage('recordThat() needs an event object.');
+            throw usage(`${method}() needs an event object.`);
         }
 
-        const type = eventName(event);
+        const type = eventName(event, method);
 
         if (recorded.has(event)) {
             throw usage(`this ${type} object is recorded already. Make a new event object for each recordThat().`);

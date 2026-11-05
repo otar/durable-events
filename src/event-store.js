@@ -1007,12 +1007,21 @@ export class EventStore extends DurableObject {
     }
 
     /**
-     * Returns the size of the database in bytes, the last sequence number, and the number of aggregates
-     * with events to deliver. For a warning before the instance is full (SQLITE_FULL).
+     * Returns the size of the database in bytes, the last sequence number, the number of aggregates with events
+     * to deliver, and the number of these deliveries that wait without an active lease. For a warning before
+     * the instance is full (SQLITE_FULL), and for an alert about deliveries that do not continue.
      */
     stats() {
         const sql = this.ctx.storage.sql;
-        const stats = { databaseSize: sql.databaseSize, lastSequence: 0, pendingDeliveries: 0, behind: 0, oldestBehindSince: null, rebuilding: [] };
+        const stats = {
+            databaseSize: sql.databaseSize,
+            lastSequence: 0,
+            pendingDeliveries: 0,
+            stoppedDeliveries: 0,
+            behind: 0,
+            oldestBehindSince: null,
+            rebuilding: [],
+        };
 
         if (!this.#tables(false)) {
             return stats;
@@ -1020,6 +1029,14 @@ export class EventStore extends DurableObject {
 
         stats.lastSequence = sql.exec('SELECT COALESCE(MAX(sequence), 0) AS value FROM events').one().value;
         stats.pendingDeliveries = sql.exec('SELECT COUNT(*) AS value FROM deliveries').one().value;
+
+        // The same filter as undelivered(): the deliveries that redeliver() can take now.
+        stats.stoppedDeliveries = sql.exec(
+            `SELECT COUNT(*) AS value FROM deliveries d
+            WHERE (d.lease IS NULL OR d.lease_until <= ?)
+                AND NOT EXISTS (SELECT 1 FROM forgotten f WHERE f.aggregate_ulid = d.aggregate_ulid)`,
+            Date.now(),
+        ).one().value;
 
         const behind = sql.exec(
             `SELECT COUNT(*) AS count, MIN(since) AS since FROM behind b

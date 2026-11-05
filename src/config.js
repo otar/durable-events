@@ -119,14 +119,15 @@ export function setupDurableEvents(options = {}) {
 
 /**
  * Returns the stored name of an event, and checks its class, if possible without I/O.
+ * method is the name of the function that the error message names.
  */
-export function eventName(event) {
+export function eventName(event, method = 'recordThat') {
     // The class from the prototype: an own "constructor" property cannot hide it.
     const EventClass = Object.getPrototypeOf(event)?.constructor;
 
     // For example an object with a null prototype.
     if (typeof EventClass !== 'function') {
-        throw usage('recordThat() needs an object of an event class.');
+        throw usage(`${method}() needs an object of an event class.`);
     }
 
     const name = EventClass.name;
