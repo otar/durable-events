@@ -97,7 +97,7 @@ describe('AggregateRoot.history()', () => {
 
         const history = await NoteAggregateRoot.history(notes.ulid);
         expect(history.map((event) => event.text)).toEqual(['Buy milk']);
-        expect(history[0].meta.store).toBe(notes.ulid);
+        expect(history[0].meta.store).toBe('global');
     });
 
     it('runs the upcasters, and reads the events of a former aggregate name', async () => {

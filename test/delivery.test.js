@@ -56,19 +56,16 @@ describe('A reactor that makes a new aggregate (README: Retries and duplicates)'
                         throw error;
                     }
                 }
-            }
-        }
 
-        // Runs after the reactor. Its error makes the delivery give UserCreated again.
-        class Gate extends EventConsumer {
-            handle(event) {
-                if (failing && event instanceof UserCreated) {
-                    throw new Error('The gate is closed.');
+                // The reactor stops after its save(), for example because the Worker stops. It is the only
+                // consumer, thus the delivery stops, and the next delivery gives UserCreated again.
+                if (failing) {
+                    throw new Error('The reactor stopped after its save().');
                 }
             }
         }
 
-        setupDurableEvents({ events, consumers: [WelcomeReactor, Gate] });
+        setupDurableEvents({ events, consumers: [WelcomeReactor] });
         const store = `reactor-${ulid()}`;
         const users = UserAggregateRoot.store(store);
         const user = users.start();
@@ -338,7 +335,7 @@ describe('forget() during a delivery', () => {
         expect(log).toEqual([]);
 
         // The other request ends its delivery round. Its ack() finds the aggregate forgotten.
-        expect(await store.ack(userUlid, 'other-request', 1)).toEqual({ owned: false, rows: [] });
+        expect(await store.ack(userUlid, 'other-request', 1)).toEqual({ owned: false, rows: [], behind: [], due: [] });
         expect(await forgetting).toBe(1);
         expect(log).toEqual(['forget']);
         expect((await deliveryRows('global')).filter((row) => row.aggregate_ulid === userUlid)).toEqual([]);
@@ -376,8 +373,8 @@ describe('Delivery pages', () => {
         setupDurableEvents({ events, consumers: [BatchProjection] });
         const noteUlid = ulid();
         const backlog = Array.from({ length: 250 }, (value, index) => storedEvent(index + 1, 'NoteAdded', { text: `${index + 1}`, tags: [] }));
-        await env.EVENT_STORE.getByName(noteUlid).append('NoteAggregateRoot', noteUlid, 0, backlog, { token: 'stopped' });
-        await expireLeases(noteUlid);
+        await env.EVENT_STORE.getByName('global').append('NoteAggregateRoot', noteUlid, 0, backlog, { token: 'stopped' });
+        await expireLeases('global');
 
         expect(await NoteAggregateRoot.redeliver(noteUlid)).toBe(250);
         expect(batches).toEqual([100, 100, 50]);
@@ -406,15 +403,15 @@ describe('Recovery', () => {
 
     it('delivers the earlier events first at the next save() after the lease expires', async () => {
         const noteUlid = ulid();
-        await env.EVENT_STORE.getByName(noteUlid).append('NoteAggregateRoot', noteUlid, 0, [
+        await env.EVENT_STORE.getByName('global').append('NoteAggregateRoot', noteUlid, 0, [
             storedEvent(1, 'NoteAdded', { text: 'One', tags: [] }),
         ], { token: 'stopped' });
-        await expireLeases(noteUlid);
+        await expireLeases('global');
 
         const notes = await NoteAggregateRoot.load(noteUlid);
         await notes.add('Two').save();
         expect(seen).toEqual(['Projection NoteAdded@1', 'Projection NoteAdded@2']);
-        expect(await deliveryRows(noteUlid)).toEqual([]);
+        expect((await deliveryRows('global')).filter((row) => row.aggregate_ulid === noteUlid)).toEqual([]);
     });
 
     it('sweeps the aggregates of an event store instance, and continues after a consumer error', async () => {
@@ -459,7 +456,7 @@ describe('Recovery', () => {
 });
 
 describe('Consumer errors', () => {
-    it('stop the delivery, and the next save() delivers the events again', async () => {
+    it('stop only the failed consumer, and its catch-up gives it the missing events', async () => {
         let failing = true;
         const first = [];
 
@@ -485,38 +482,54 @@ describe('Consumer errors', () => {
 
         expect(error).toBeInstanceOf(ConsumerError);
         expect(error.consumer).toBe('FlakyProjection');
-        expect(error.undelivered.map((meta) => meta.version)).toEqual([1]);
+        expect(error.undelivered).toEqual([]);
         expect(seen).toEqual([]);
         expect(first).toEqual(['UserCreated@1']);
 
+        // The failed consumer waits for its retry time. The next save() leaves it out.
         failing = false;
         await user.markActive().save();
+        expect(seen).toEqual([]);
+        expect(first).toEqual(['UserCreated@1', 'UserMarkedActive@2']);
 
-        // At least one time: the first consumer gets event 1 again.
+        // The catch-up gives only the failed consumer its events, in order. The first consumer gets nothing again.
+        expect(await UserAggregateRoot.redeliver(user.ulid)).toBe(2);
         expect(seen).toEqual(['FlakyProjection UserCreated@1', 'FlakyProjection UserMarkedActive@2']);
-        expect(first).toEqual(['UserCreated@1', 'UserCreated@1', 'UserMarkedActive@2']);
+        expect(first).toEqual(['UserCreated@1', 'UserMarkedActive@2']);
+        expect(await UserAggregateRoot.redeliver(user.ulid)).toBe(0);
     });
 
-    it('of an independent consumer do not stop the other consumers', async () => {
-        class Analytics extends EventConsumer {
-            static independent = true;
+    it('stop the delivery for all consumers when each consumer of the round fails, as in version 0.3', async () => {
+        let failing = true;
 
-            handle() {
-                throw new Error('Analytics is down.');
+        class OnlyProjection extends EventConsumer {
+            handle(event) {
+                if (failing) {
+                    throw new Error('The read model is down.');
+                }
+
+                seen.push(entry(this, event));
             }
         }
 
-        setupDurableEvents({ events, consumers: [Analytics, Projection] });
+        setupDurableEvents({ events, consumers: [OnlyProjection] });
         const user = UserAggregateRoot.start();
-        const error = await user.create('otar@example.com', 'hash').markActive().save().catch((caught) => caught);
+        const error = await user.create('otar@example.com', 'hash').save().catch((caught) => caught);
 
         expect(error).toBeInstanceOf(ConsumerError);
-        expect(error.consumer).toBe('Analytics');
-        expect(error.failures.map((failure) => failure.consumer)).toEqual(['Analytics']);
-        expect(seen).toEqual(['Projection UserCreated@1', 'Projection UserMarkedActive@2']);
+        expect(error.undelivered.map((meta) => meta.version)).toEqual([1]);
 
-        // The delivery is complete for the other consumers. Nothing is delivered again.
-        expect(await UserAggregateRoot.redeliver(user.ulid)).toBe(0);
+        failing = false;
+        await user.markActive().save();
+        expect(seen).toEqual(['OnlyProjection UserCreated@1', 'OnlyProjection UserMarkedActive@2']);
+    });
+
+    it('make setupDurableEvents() reject a consumer with static independent', () => {
+        class Analytics extends EventConsumer {
+            static independent = true;
+        }
+
+        expect(() => setupDurableEvents({ events, consumers: [Analytics] })).toThrow('static independent');
     });
 });
 
@@ -535,6 +548,76 @@ describe('handleAll()', () => {
         await UserAggregateRoot.start().create('otar@example.com', 'hash').markActive().save();
 
         expect(batches).toEqual([[1, 2]]);
+        expect(seen).toEqual(['Projection UserCreated@1', 'Projection UserMarkedActive@2']);
+    });
+
+    it('finds the failed event: after a failed call, it gives one event for each call', async () => {
+        const batches = [];
+
+        class BatchFailsAtTwo extends EventConsumer {
+            handleAll(events) {
+                batches.push(events.map((event) => event.meta.version));
+
+                if (events.some((event) => event.meta.version === 2)) {
+                    throw new Error('Consumer failure for the test.');
+                }
+            }
+        }
+
+        setupDurableEvents({ events, consumers: [BatchFailsAtTwo] });
+        const error = await UserAggregateRoot.start().create('otar@example.com', 'hash').markActive().save().catch((caught) => caught);
+
+        expect(error).toBeInstanceOf(ConsumerError);
+        expect(error.event.meta.version).toBe(2);
+        expect(error.events.map((event) => event.meta.version)).toEqual([2]);
+        expect(batches).toEqual([[1, 2], [1], [2]]);
+    });
+
+    it('keeps the error of the batch when forget() erases the aggregate during the call', async () => {
+        // The second consumer cannot erase its data. The ConsumerError of forget() is the signal to call forget() again.
+        class Audit extends EventConsumer {
+            forget() {
+                throw new Error('Audit cannot erase the data.');
+            }
+        }
+
+        class EraseAll extends EventConsumer {
+            async handleAll(events) {
+                if (events.some((event) => event.meta.type === 'UserMarkedActive')) {
+                    await UserAggregateRoot.forget(events[0].meta.aggregateUlid);
+                }
+            }
+        }
+
+        setupDurableEvents({ events, consumers: [EraseAll, Audit] });
+        const error = await UserAggregateRoot.start().create('otar@example.com', 'hash').markActive().save().catch((caught) => caught);
+
+        expect(error).toBeInstanceOf(ConsumerError);
+        expect(error.consumer).toBe('EraseAll');
+        expect(error.cause).toBeInstanceOf(ConsumerError);
+        expect(error.cause.consumer).toBe('Audit');
+        expect(error.events.map((event) => event.meta.version)).toEqual([1, 2]);
+    });
+
+    it('has all events when each call with one event succeeds after a failed call', async () => {
+        let failed = false;
+        const batches = [];
+
+        class BatchFailsOnce extends EventConsumer {
+            handleAll(events) {
+                batches.push(events.map((event) => event.meta.version));
+
+                if (!failed) {
+                    failed = true;
+                    throw new Error('A short failure for the test.');
+                }
+            }
+        }
+
+        setupDurableEvents({ events, consumers: [BatchFailsOnce, Projection] });
+        await UserAggregateRoot.start().create('otar@example.com', 'hash').markActive().save();
+
+        expect(batches).toEqual([[1, 2], [1], [2]]);
         expect(seen).toEqual(['Projection UserCreated@1', 'Projection UserMarkedActive@2']);
     });
 });

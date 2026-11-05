@@ -9,9 +9,10 @@ export const config = {
     consumers: [],
     locationHint: undefined,
     jurisdiction: undefined,
+    store: 'global', // The default event store instance
 };
 
-const OPTIONS = ['events', 'consumers', 'binding', 'locationHint', 'jurisdiction'];
+const OPTIONS = ['events', 'consumers', 'binding', 'store', 'locationHint', 'jurisdiction'];
 
 const loadedEvents = new Map();
 
@@ -33,7 +34,7 @@ export function setupDurableEvents(options = {}) {
         throw usage(`setupDurableEvents() has no option "${unknown}". The options are ${OPTIONS.join(', ')}.`);
     }
 
-    const { events, consumers = [], binding = 'EVENT_STORE', locationHint, jurisdiction } = options;
+    const { events, consumers = [], binding = 'EVENT_STORE', store = 'global', locationHint, jurisdiction } = options;
 
     // A minifier that changes class names also changes this name. The class
     // names are the event names in the event store, thus stop now.
@@ -61,6 +62,10 @@ export function setupDurableEvents(options = {}) {
         );
     }
 
+    if (typeof store !== 'string' || store === '') {
+        throw usage('"store" must be the name of an event store instance, for example \'global\'.');
+    }
+
     for (const [name, value, example] of [['locationHint', locationHint, 'weur'], ['jurisdiction', jurisdiction, 'eu']]) {
         if (value !== undefined && (typeof value !== 'string' || value === '')) {
             throw usage(`"${name}" must be a string, for example '${example}'.`);
@@ -77,10 +82,28 @@ export function setupDurableEvents(options = {}) {
     const keys = Array.isArray(consumers) ? [...consumers.keys()] : Object.keys(consumers).sort();
     const consumerClasses = keys.map((key) => consumers[key]);
 
+    const names = new Map();
+
     for (const [index, Consumer] of consumerClasses.entries()) {
         if (!(Consumer?.prototype instanceof EventConsumer)) {
             throw usage(`${Consumer?.name ?? `the consumer ${keys[index]}`} must be a class that extends EventConsumer.${GLOB_HINT}`);
         }
+
+        // The event store keeps the position of a consumer that is behind by the class name.
+        if (Consumer.name === '' || Consumer.name === 'default') {
+            throw usage(`the consumer ${keys[index]} needs a class name, for example export default class UserProjection extends EventConsumer.`);
+        }
+
+        if (names.has(Consumer.name)) {
+            throw usage(`the consumers ${names.get(Consumer.name)} and ${keys[index]} have the same class name ${Consumer.name}. Each consumer needs its own name.`);
+        }
+
+        if (Consumer.independent !== undefined) {
+            throw usage(`${Consumer.name} has static independent, but the library does not have this field any more. `
+                + 'Remove it: if a consumer fails, the other consumers continue, and the failed consumer catches up later.');
+        }
+
+        names.set(Consumer.name, keys[index]);
     }
 
     // All checks passed. Now change the configuration.
@@ -88,6 +111,7 @@ export function setupDurableEvents(options = {}) {
     config.loadEvent = eventClasses ? null : events;
     config.consumers = consumerClasses.map((Consumer) => new Consumer());
     config.binding = binding;
+    config.store = store;
     config.locationHint = locationHint;
     config.jurisdiction = jurisdiction;
     loadedEvents.clear();
@@ -165,25 +189,23 @@ export async function eventClass(name) {
 /**
  * Returns the name of the event store instance, if the code does not give one with store().
  */
-export function defaultStoreName(aggregateClass, aggregateUlid) {
+export function defaultStoreName(aggregateClass) {
     const { storeName } = aggregateClass;
 
-    if (storeName !== undefined) {
-        if (typeof storeName !== 'string' || storeName === '') {
-            throw usage(`${aggregateClass.name}.storeName must be a string that is not empty.`);
-        }
-
-        return storeName;
+    if (storeName === undefined) {
+        return config.store;
     }
 
-    switch (aggregateClass.defaultStore) {
-        case 'global':
-            return 'global';
-        case 'per-aggregate':
-            return aggregateUlid;
-        default:
-            throw usage(`${aggregateClass.name}.defaultStore must be 'global' or 'per-aggregate'.`);
+    if (storeName === null) {
+        throw usage(`${aggregateClass.name} has storeName = null, thus each call needs store(name). `
+            + `For example: ${aggregateClass.name}.store(name).load(ulid).`);
     }
+
+    if (typeof storeName !== 'string' || storeName === '') {
+        throw usage(`${aggregateClass.name}.storeName must be a string that is not empty, or null.`);
+    }
+
+    return storeName;
 }
 
 /**

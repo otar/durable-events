@@ -78,3 +78,29 @@ export async function deliveryRows(storeName) {
     return runInDurableObject(env.EVENT_STORE.getByName(storeName), (instance, state) =>
         state.storage.sql.exec('SELECT * FROM deliveries').toArray());
 }
+
+/**
+ * Returns the rows of the table behind of an event store instance.
+ */
+export async function behindRows(storeName) {
+    return runInDurableObject(env.EVENT_STORE.getByName(storeName), (instance, state) =>
+        state.storage.sql.exec('SELECT * FROM behind ORDER BY aggregate_ulid, consumer').toArray());
+}
+
+/**
+ * Makes the retry time of each consumer that is behind past, as after the wait.
+ */
+export async function expireRetries(storeName) {
+    await runInDurableObject(env.EVENT_STORE.getByName(storeName), (instance, state) => {
+        state.storage.sql.exec('UPDATE behind SET retry_at = 0');
+    });
+}
+
+/**
+ * Makes the wait of each rebuild of an event store instance past, as 65 seconds later.
+ */
+export async function expirePauses(storeName) {
+    await runInDurableObject(env.EVENT_STORE.getByName(storeName), (instance, state) => {
+        state.storage.sql.exec('UPDATE rebuilds SET started_at = 0');
+    });
+}

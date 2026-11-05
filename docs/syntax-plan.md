@@ -10,6 +10,12 @@
 > After version 0.3.0, `configure()` has the new name `setupDurableEvents()`. This file keeps the old name.
 >
 > [CHANGELOG.md](../CHANGELOG.md) lists all changes. Section 13 lists the statements of this plan that version 0.3.0 changed.
+>
+> The unreleased version after 0.3.0 changes more decisions. This file does not describe them in the sections below:
+>
+> - The `'per-aggregate'` mode and `static defaultStore` are removed (decision 6 of section 12). The default instance is `'global'`, or the `store` of `setupDurableEvents()`. `static storeName` and `store(name)` stay.
+> - `static independent` is removed. If a consumer fails, the other consumers continue, and the failed consumer catches up later.
+> - `replay()` has filters. `rebuild()` makes the read model of one consumer again, with a pause of its live deliveries.
 
 Status: approved. Version 0.3.0 of the library in `src/` implements this plan, with the changes of section 13. Section 12 shows the decisions, and section 13 shows what is implemented.
 

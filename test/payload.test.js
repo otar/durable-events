@@ -55,8 +55,6 @@ class Recorder extends EventConsumer {
 }
 
 class PayloadAggregateRoot extends AggregateRoot {
-    static defaultStore = 'per-aggregate';
-
     history = [];
 
     record(event) {
@@ -221,7 +219,7 @@ describe('Payload of a recorded event', () => {
 });
 
 describe('Stored events that cannot load', () => {
-    const globalStore = (aggregateUlid) => env.EVENT_STORE.getByName(aggregateUlid);
+    const globalStore = () => env.EVENT_STORE.getByName('global');
 
     async function appendRows(aggregateUlid, rows) {
         await globalStore(aggregateUlid).append('PayloadAggregateRoot', aggregateUlid, 0, rows);

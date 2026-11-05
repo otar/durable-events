@@ -112,13 +112,15 @@ describe('AggregateRoot', () => {
         expect(error.consumer).toBe('FailingConsumer');
         expect(error.event.meta.type).toBe('UserCreated');
         expect(error.cause.message).toBe('Consumer failure for the test.');
-        expect(error.undelivered.map((meta) => meta.version)).toEqual([1, 2]);
-        expect(received).toEqual([]);
+
+        // The other consumer continues. The failed consumer catches up later, thus nothing is undelivered for all.
+        expect(error.undelivered).toEqual([]);
+        expect(received.map((event) => event.meta.version)).toEqual([1, 2]);
         expect((await UserAggregateRoot.load(userUlid)).version).toBe(2);
 
         // A save() without new events delivers nothing.
         await user.save();
-        expect(received).toEqual([]);
+        expect(received.map((event) => event.meta.version)).toEqual([1, 2]);
     });
 
     it('keeps the payloads out of the log data of a ConsumerError', async () => {
@@ -404,13 +406,38 @@ describe('Retries', () => {
 });
 
 describe('EventStore', () => {
-    it('keeps the events of a per-aggregate class in its own instance', async () => {
+    it('keeps the events of a class without storeName in the instance of setupDurableEvents()', async () => {
         const noteUlid = ulid();
         await (await NoteAggregateRoot.load(noteUlid)).add('One').add('Two').save();
+        expect((await env.EVENT_STORE.getByName('global').load(noteUlid)).rows).toHaveLength(2);
 
-        expect((await env.EVENT_STORE.getByName(noteUlid).load(noteUlid)).rows).toHaveLength(2);
-        expect((await env.EVENT_STORE.getByName('global').load(noteUlid)).rows).toEqual([]);
-        expect((await NoteAggregateRoot.load(noteUlid)).notes).toEqual(['One', 'Two']);
+        setupDurableEvents({ events: import.meta.glob('./fixtures/events/*.js', { eager: true, import: 'default' }), store: 'main-notes' });
+        const otherUlid = ulid();
+        await (await NoteAggregateRoot.load(otherUlid)).add('Three').save();
+
+        expect((await env.EVENT_STORE.getByName('main-notes').load(otherUlid)).rows).toHaveLength(1);
+        expect((await env.EVENT_STORE.getByName('global').load(otherUlid)).rows).toEqual([]);
+        expect((await NoteAggregateRoot.load(otherUlid)).notes).toEqual(['Three']);
+        expect((await NoteAggregateRoot.load(noteUlid)).version).toBe(0);
+    });
+
+    it('needs store(name) for each call of a class with storeName = null', async () => {
+        class ChatAggregateRoot extends NoteAggregateRoot {
+            static storeName = null;
+        }
+
+        const chatUlid = ulid();
+        await expect(ChatAggregateRoot.load(chatUlid)).rejects.toMatchObject({ code: 'USAGE' });
+        expect(() => ChatAggregateRoot.start(chatUlid)).toThrow('storeName = null');
+        await expect(ChatAggregateRoot.forget(chatUlid)).rejects.toMatchObject({ code: 'USAGE' });
+        await expect(ChatAggregateRoot.redeliver(chatUlid)).rejects.toMatchObject({ code: 'USAGE' });
+
+        // fromHistory() needs no instance.
+        expect(ChatAggregateRoot.fromHistory(chatUlid, []).version).toBe(0);
+
+        await ChatAggregateRoot.store(chatUlid).start(chatUlid).add('Hello').save();
+        expect((await env.EVENT_STORE.getByName(chatUlid).load(chatUlid)).rows).toHaveLength(1);
+        expect((await ChatAggregateRoot.store(chatUlid).load(chatUlid)).notes).toEqual(['Hello']);
     });
 
     it('uses the event store that store() names', async () => {
@@ -438,7 +465,7 @@ describe('EventStore', () => {
             await notes.save();
         }
 
-        const store = env.EVENT_STORE.getByName(notes.ulid);
+        const store = env.EVENT_STORE.getByName('global');
         const firstPage = await store.load(notes.ulid);
         expect(firstPage.complete).toBe(false);
         expect(firstPage.rows.map((row) => row.version)).toEqual([1, 2, 3, 4]);
@@ -511,9 +538,10 @@ describe('EventStore', () => {
 
     it('stores nothing for a load() of an unknown aggregate', async () => {
         const noteUlid = ulid();
-        await NoteAggregateRoot.load(noteUlid);
+        const name = `fresh-${noteUlid}`;
+        await NoteAggregateRoot.store(name).load(noteUlid);
 
-        const tables = await runInDurableObject(env.EVENT_STORE.getByName(noteUlid), (instance, state) =>
+        const tables = await runInDurableObject(env.EVENT_STORE.getByName(name), (instance, state) =>
             state.storage.sql.exec("SELECT name FROM sqlite_master WHERE type = 'table'").toArray());
         expect(tables).toEqual([]);
     });

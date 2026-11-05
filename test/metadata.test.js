@@ -19,11 +19,15 @@ class Recorder extends EventConsumer {
     }
 }
 
-class Failing extends EventConsumer {
-    handle() {
+// Fails while failing is true, then records. As the only consumer, its failure stops the delivery,
+// thus the next delivery gives the events again.
+class FlakyRecorder extends EventConsumer {
+    handle(event) {
         if (failing) {
             throw new Error('The consumer is down.');
         }
+
+        seen.push(event);
     }
 }
 
@@ -208,7 +212,7 @@ describe('meta.custom after the save()', () => {
         const users = UserAggregateRoot.store(name);
         const user = users.start();
 
-        setupDurableEvents({ events, consumers: [Recorder, Failing] });
+        setupDurableEvents({ events, consumers: [FlakyRecorder] });
         failing = true;
 
         const error = await caught(() => user.withMetadata({ ip: '192.0.2.1' }).create('otar@example.com', 'hash').save(), 'CONSUMER_FAILED');
@@ -228,7 +232,7 @@ describe('meta.custom after the save()', () => {
         const name = newStore();
         const user = UserAggregateRoot.store(name).start().withMetadata({ actorUlid: 'actor-1' });
 
-        setupDurableEvents({ events, consumers: [Recorder, Failing] });
+        setupDurableEvents({ events, consumers: [FlakyRecorder] });
         failing = true;
         await caught(() => user.create('otar@example.com', 'hash').save(), 'CONSUMER_FAILED');
 
@@ -267,7 +271,7 @@ describe('meta.custom after the save()', () => {
         }
 
         // Each row has approximately 3.6 MB as UTF-16. Without the metadata, a page would have 8 rows.
-        const page = await stub(notes.ulid).load(notes.ulid);
+        const page = await stub('global').load(notes.ulid);
         expect(page.rows.map((row) => row.version)).toEqual([1, 2, 3, 4]);
         expect(page.complete).toBe(false);
 
@@ -298,18 +302,22 @@ describe('meta.store', () => {
         }
     });
 
-    it('is the ULID of the aggregate for a per-aggregate class', async () => {
-        const notes = NoteAggregateRoot.start();
-        await notes.add('Buy milk').save();
+    it('is the name of store(name) for a class with storeName = null', async () => {
+        class ChatAggregateRoot extends NoteAggregateRoot {
+            static storeName = null;
+        }
 
-        expect(seen[0].meta.store).toBe(notes.ulid);
+        const chatUlid = ulid();
+        await ChatAggregateRoot.store(chatUlid).start(chatUlid).add('Hello').save();
+
+        expect(seen[0].meta.store).toBe(chatUlid);
     });
 
     it('names the instance in a redelivery of a sweep and in replay()', async () => {
         const name = newStore();
         const user = UserAggregateRoot.store(name).start();
 
-        setupDurableEvents({ events, consumers: [Recorder, Failing] });
+        setupDurableEvents({ events, consumers: [FlakyRecorder] });
         failing = true;
         await caught(() => user.create('otar@example.com', 'hash').save(), 'CONSUMER_FAILED');
 

@@ -47,7 +47,7 @@ export class ConcurrencyError extends DurableEventsError {
  * A consumer threw an error. The events are stored.
  */
 export class ConsumerError extends DurableEventsError {
-    constructor({ consumer, event = null, events = event ? [event] : [], cause, failures = [], undelivered = [], aggregateUlid, resumeAfter }) {
+    constructor({ consumer, event = null, events = event ? [event] : [], cause, failures = [], undelivered = [], aggregateUlid, resumeAfter, sequence }) {
         super(
             'CONSUMER_FAILED',
             event
@@ -63,6 +63,10 @@ export class ConsumerError extends DurableEventsError {
 
         if (resumeAfter !== undefined) {
             this.resumeAfter = resumeAfter;
+        }
+
+        if (sequence !== undefined) {
+            this.sequence = sequence;
         }
 
         // The events have the payloads, for example personal data. Error loggers copy the enumerable
@@ -91,6 +95,7 @@ export class ConsumerError extends DurableEventsError {
             })),
             undelivered: this.undelivered,
             ...(this.resumeAfter === undefined ? {} : { resumeAfter: this.resumeAfter }),
+            ...(this.sequence === undefined ? {} : { sequence: this.sequence }),
         };
     }
 }
