@@ -1,5 +1,5 @@
 import { eventName } from './config.js';
-import { DurableEventsError } from './errors.js';
+import { DurableEventsError, textOf } from './errors.js';
 import { NO_METADATA, addMetadata, checkPayloadSize, makeEvent, payloadOf } from './events.js';
 import { isUlid, ulid } from './ulid.js';
 
@@ -25,7 +25,7 @@ export function testEvent(event, meta = {}) {
         throw usage(`testEvent() has no meta value "${unknown}". The values are ${KEYS.join(', ')}.`);
     }
 
-    const type = eventName(event);
+    const type = eventName(event, 'testEvent');
     const { payload, json } = payloadOf(event, type);
     // A value of undefined gets the default. Each other value must be valid, also null.
     const given = (key, fallback) => (meta[key] === undefined ? fallback() : meta[key]);
@@ -45,7 +45,7 @@ export function testEvent(event, meta = {}) {
 
     for (const key of ['eventUlid', 'aggregateUlid']) {
         if (!isUlid(values[key])) {
-            throw usage(`testEvent() needs "${key}" as a valid ULID, not ${values[key]}.`);
+            throw usage(`testEvent() needs "${key}" as a valid ULID, not ${textOf(values[key])}.`);
         }
     }
 
@@ -56,13 +56,13 @@ export function testEvent(event, meta = {}) {
     }
 
     if (!Number.isSafeInteger(values.version) || values.version < 1) {
-        throw usage(`testEvent() needs "version" as an integer of 1 or more, not ${values.version}.`);
+        throw usage(`testEvent() needs "version" as an integer of 1 or more, not ${textOf(values.version)}.`);
     }
 
     // Only the form of recordThat(), for example '2026-01-01T00:00:00.000Z'. Date.parse() also accepts
     // other forms, and it changes a day that does not exist, for example February 30, to another day.
     if (typeof values.createdAt !== 'string' || Number.isNaN(Date.parse(values.createdAt)) || new Date(values.createdAt).toISOString() !== values.createdAt) {
-        throw usage(`testEvent() needs "createdAt" in the form of toISOString(), for example '2026-01-01T00:00:00.000Z', not ${values.createdAt}.`);
+        throw usage(`testEvent() needs "createdAt" in the form of toISOString(), for example '2026-01-01T00:00:00.000Z', not ${textOf(values.createdAt)}.`);
     }
 
     return makeEvent(Object.getPrototypeOf(event), payload, values);

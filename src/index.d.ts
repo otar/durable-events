@@ -21,7 +21,7 @@ export interface EventMeta {
 export type Recorded<E extends object = object> = Readonly<E> & { readonly meta: EventMeta };
 
 /** The metadata of an event that a log can keep: no payload. */
-export type EventSummary = Pick<EventMeta, 'eventUlid' | 'type' | 'aggregateUlid' | 'version'>;
+export type EventSummary = Pick<EventMeta, 'eventUlid' | 'type' | 'aggregateType' | 'aggregateUlid' | 'store' | 'version'>;
 
 /**
  * Base class for aggregates. Make an aggregate only with load() or start().
@@ -314,8 +314,13 @@ export interface Stats {
     databaseSize: number;
     /** The sequence number of the last stored event. */
     lastSequence: number;
-    /** The number of aggregates with a delivery that is not complete. */
+    /** The number of aggregates with a delivery that is not complete. This includes the deliveries that run now. */
     pendingDeliveries: number;
+    /**
+     * The number of deliveries that wait without an active lease: each consumer failed, an event cannot load, or the Worker stopped.
+     * redeliver() takes them. A healthy instance shows 0, also when it is busy.
+     */
+    stoppedDeliveries: number;
     /** The number of consumers that are behind, counted once for each aggregate. */
     behind: number;
     /** The time of the oldest first failure of a consumer that is behind, or null. */
@@ -369,11 +374,11 @@ export interface ConsumerErrorLog {
     consumer: string;
     aggregateUlid: string | undefined;
     event: EventSummary | null;
-    cause: { name: string; message: string } | string;
+    cause: { name: string; message: string; stack?: string } | string;
     failures: Array<{
         consumer: string;
         event: EventSummary | null;
-        cause: { name: string; message: string } | string;
+        cause: { name: string; message: string; stack?: string } | string;
     }>;
     undelivered: EventSummary[];
     resumeAfter?: number;

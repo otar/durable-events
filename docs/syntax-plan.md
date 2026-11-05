@@ -11,7 +11,7 @@
 >
 > [CHANGELOG.md](../CHANGELOG.md) lists all changes. Section 13 lists the statements of this plan that version 0.3.0 changed.
 >
-> The unreleased version after 0.3.0 changes more decisions. This file does not describe them in the sections below:
+> Version 0.4.0 changes more decisions. This file does not describe them in the sections below:
 >
 > - The `'per-aggregate'` mode and `static defaultStore` are removed (decision 6 of section 12). The default instance is `'global'`, or the `store` of `setupDurableEvents()`. `static storeName` and `store(name)` stay.
 > - `static independent` is removed. If a consumer fails, the other consumers continue, and the failed consumer catches up later.
@@ -953,7 +953,7 @@ Version 0.3.0 changed these statements of the plan. The README has the current b
 - Section 10, item 4: `redeliver()` and `replay()` repair a read model.
 - Section 10, item 5: `forget()` erases the payloads of an aggregate.
 
-Implemented after version 0.3.0 (not released):
+Implemented in version 0.4.0:
 
 - Custom metadata: `withMetadata()` and `event.meta.custom` (section 10, item 7). The event store keeps it in the column `metadata`. `forget()` erases it with the payload.
 - `history(ulid, { after, until })`: the stored events of one aggregate. The RPC method `load()` had the argument `untilVersion` already.

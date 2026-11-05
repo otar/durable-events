@@ -13,13 +13,13 @@ This README is the reference. [CHANGELOG.md](CHANGELOG.md) lists the changes of 
 ## Install
 
 ```bash
-npm install github:otar/durable-events#v0.3.0
+npm install github:otar/durable-events#v0.4.0
 ```
 
 The repository is private. Thus git needs credentials for GitHub, for example an SSH key. With an SSH key, you can also give the SSH URL:
 
 ```bash
-npm install git+ssh://git@github.com/otar/durable-events.git#v0.3.0
+npm install git+ssh://git@github.com/otar/durable-events.git#v0.4.0
 ```
 
 Then install the build tools:
@@ -327,6 +327,22 @@ export default class UserAggregateRoot extends AggregateRoot {
 
 ESLint (`no-undef`) finds a typo in a `case` label, because the labels are classes.
 
+In TypeScript, a `switch` on `event.constructor` does not narrow the type of the event. Thus each case needs a cast. Use `switch (true)` with `instanceof` cases. Then each case has the type of its event class, without a cast (TypeScript 5.3 or later):
+
+```ts
+applyEvents(event: Recorded): void {
+    switch (true) {
+        case event instanceof UserCreated:
+            this.email = event.email;
+            break;
+
+        case event instanceof UserMarkedActive:
+            this.active = true;
+            break;
+    }
+}
+```
+
 Members of an aggregate:
 
 | Member | Description |
@@ -556,6 +572,90 @@ export default class WelcomeEmail extends EventConsumer {
 
 `sendEmail()` is your own code.
 
+### Slow work in a queue
+
+A consumer runs in the request of `save()`. Slow work, for example a call to another system, makes each command slow. Send such work to a Cloudflare Queue. Then a queue consumer does the work later, outside the request.
+
+`wrangler.jsonc`:
+
+```jsonc
+{
+    "queues": {
+        "producers": [{ "binding": "ORDER_QUEUE", "queue": "my-app-orders" }],
+        "consumers": [{ "queue": "my-app-orders", "max_retries": 10, "retry_delay": 60, "dead_letter_queue": "my-app-orders-failed" }]
+    }
+}
+```
+
+The consumer sends only the IDs of each event to the queue:
+
+```js
+// src/consumers/90-ForwardOrders.js
+import { env } from 'cloudflare:workers';
+import { EventConsumer } from 'durable-events';
+import OrderPlaced from '../events/OrderPlaced.js';
+
+export default class ForwardOrders extends EventConsumer {
+    // replay() and rebuild() must not send the events again.
+    static replay = false;
+
+    async handleAll(events) {
+        const messages = events
+            .filter((event) => event instanceof OrderPlaced)
+            .map(({ meta }) => ({ body: { eventUlid: meta.eventUlid, store: meta.store, aggregateUlid: meta.aggregateUlid, version: meta.version } }));
+
+        // sendBatch() accepts 100 messages at most.
+        for (let index = 0; index < messages.length; index += 100) {
+            await env.ORDER_QUEUE.sendBatch(messages.slice(index, index + 100));
+        }
+    }
+}
+```
+
+The queue consumer reads each event with `history()`:
+
+```js
+// src/index.js
+import './event-sourcing.js';
+import OrderAggregateRoot from './aggregates/OrderAggregateRoot.js';
+import { notifyWarehouse } from './warehouse.js';
+
+export default {
+    // fetch() and scheduled() as in Use and in Redeliver.
+
+    async queue(batch) {
+        for (const message of batch.messages) {
+            const { eventUlid, store, aggregateUlid, version } = message.body;
+
+            try {
+                const [event] = await OrderAggregateRoot.store(store).history(aggregateUlid, { after: version - 1, until: version });
+
+                // The idempotency key stops a second call for the same event.
+                if (event) {
+                    await notifyWarehouse(event, { idempotencyKey: eventUlid });
+                }
+
+                message.ack();
+            } catch (error) {
+                // forget() erased the order. There is nothing to send.
+                if (error.code === 'AGGREGATE_FORGOTTEN') {
+                    message.ack();
+                } else {
+                    message.retry();
+                }
+            }
+        }
+    },
+};
+```
+
+`notifyWarehouse()` is your own code. Rules for this recipe:
+
+- Send only IDs, not the payload. One queue message can have 128 KB at most, but a payload can have 1,900,000 bytes. Also, the queue then keeps no personal data after `forget()`.
+- The queue gives a message at least once, and the library also gives an event at least once. Thus the slow work needs an idempotency key, for example `eventUlid`.
+- If the queue fails, `ForwardOrders` is behind, and it catches up later. The other consumers continue. If `ForwardOrders` is the only consumer, the delivery stops, and `redeliver()` tries it again.
+- After `max_retries` tries, Cloudflare moves the message to the dead letter queue. Without a dead letter queue, Cloudflare deletes the message, and the library does not send the event again. Thus give each queue a dead letter queue, and examine its messages.
+
 ## Use
 
 ```js
@@ -752,10 +852,10 @@ export default {
             console.error({ aggregateUlid, consumer: consumer ?? 'stopped delivery' }, error instanceof ConsumerError ? error.toJSON() : error);
         }
 
-        const { behind, oldestBehindSince, pendingDeliveries } = await stats();
+        const { behind, oldestBehindSince, stoppedDeliveries } = await stats();
 
-        if (behind > 0 || pendingDeliveries > 0) {
-            console.warn(`${behind} behind since ${oldestBehindSince}, ${pendingDeliveries} stopped`);
+        if (behind > 0 || stoppedDeliveries > 0) {
+            console.warn(`${behind} behind since ${oldestBehindSince}, ${stoppedDeliveries} stopped`);
         }
     },
 };
@@ -863,6 +963,9 @@ import OrderPlaced from '../events/OrderPlaced.js';
 import InvoiceAggregateRoot from '../aggregates/InvoiceAggregateRoot.js';
 
 export default class OpenInvoice extends EventConsumer {
+    // replay() and rebuild() are for read models. This reactor changes state.
+    static replay = false;
+
     async handle(event) {
         if (!(event instanceof OrderPlaced)) {
             return;
@@ -890,8 +993,9 @@ export default class OpenInvoice extends EventConsumer {
 ```
 
 - The second run gets a `ConcurrencyError`, because the ULID has events already. The reactor then does nothing.
-- After `forget()` of the invoice, the next run gets an error with the code `AGGREGATE_FORGOTTEN`. This also means that an earlier run made the invoice. Without this check, each redelivery and each `replay()` of the order event fails.
+- After `forget()` of the invoice, the next run gets an error with the code `AGGREGATE_FORGOTTEN`. This also means that an earlier run made the invoice. Without this check, each redelivery of the order event fails.
 - Catch the `ConsumerError` of the new aggregate. Else the reactor fails for the order event, and it stays behind for this order until its catch-up.
+- Set `static replay = false`. Then `replay()` and `rebuild()` do not run the reactor. Without it, `replay()` makes an invoice for each old order without an invoice, for example for the orders from before the reactor.
 - Use the ULID of an event for one new aggregate only. A second aggregate can also need the same event. Then let a second reactor react to an event of the first new aggregate, for example `InvoiceOpened`. The second reactor uses the ULID of that event.
 
 ### A create request that comes again
@@ -939,6 +1043,8 @@ export async function createUser(request) {
 }
 ```
 
+The client sends the ULID in capital letters. `isUlid()` accepts only this form: 26 capital Crockford base32 characters. A client library can make a ULID with small letters. Then change it to capital letters before the request.
+
 Handle a `ConsumerError` as in [Use](#use). With this rule, a client can also send the request again after a `ConsumerError`.
 
 The check finds an aggregate of another class only in the same event store instance. A client can also send the ULID of an aggregate in another instance, for example of a class with `static storeName = null`. Then two aggregates have the same ULID. Thus a consumer must erase only the data of its own aggregate type in `forget()`, as `UserProjection` does (see [Consumers](#consumers)).
@@ -969,7 +1075,9 @@ export async function getOrder(orderUlid) {
 }
 
 export async function changeAddress(request, orderUlid) {
-    const expected = request.headers.get('If-Match');
+    // Cloudflare can make an ETag weak, for example W/"3" for a compressed response.
+    // The version is an exact number, thus the weak form is also correct here.
+    const expected = request.headers.get('If-Match')?.replace(/^W\//, '') ?? null;
 
     if (expected === null) {
         return new Response('The If-Match header is necessary.', { status: 428 });
@@ -1339,7 +1447,7 @@ Each error that the library makes is a `DurableEventsError` with a `code`. Use t
 | `event` | The event at which the consumer failed. |
 | `events` | The events of the failed call: the failed event. |
 | `failures` | One `{ consumer, cause, event }` item for each consumer that failed. |
-| `undelivered` | The metadata (`eventUlid`, `type`, `aggregateUlid`, `version`) of the events that the next delivery gives again to all consumers. If only some consumers failed, it is empty: the failed consumers catch up later. |
+| `undelivered` | The metadata (`eventUlid`, `type`, `aggregateType`, `aggregateUlid`, `store`, `version`) of the events that the next delivery gives again to all consumers. If only some consumers failed, it is empty: the failed consumers catch up later. |
 | `resumeAfter` | From `replay()` and `rebuild()`. For `replay()`: all consumers have the events up to this sequence number, thus call `replay()` with `after: error.resumeAfter`. For `rebuild()`: the position that the rebuild committed. The next `rebuild()` call continues after it. |
 | `sequence` | From `replay()` and `rebuild()`: the sequence number of the failed event. For `rebuild()`, `rebuild({ consumer, skip: error.sequence })` skips this event. |
 | `cause` | The original error. |
@@ -1378,6 +1486,7 @@ After a failure, the event store writes more rows:
 - Each consumer that fails while other consumers continue writes 1 row in the table `behind`.
 - A catch-up writes 2 rows: 1 for its lease, and 1 for its result. Each more page of 100 events writes 1 row.
 - A failed catch-up writes 2 rows. Two rules limit these writes during an outage. The wait after each failure grows up to 1 hour. And one `redeliver()` call stops the other catch-ups of a failed consumer.
+- A stopped delivery writes 2 rows at each try: 1 for its lease, and 1 for its result. It has no wait, thus each `redeliver()` call tries it again. With a cron every 5 minutes, one stopped delivery writes 576 rows each day. One call tries at most `limit` stopped deliveries, thus it writes at most 2 rows for each unit of `limit`. With the default `limit` of 100 and a cron every 5 minutes, the stopped deliveries write at most 57,600 rows each day. Thus watch `stats().stoppedDeliveries`, and repair the consumers fast.
 
 These numbers are measured in local workerd.
 
@@ -1389,12 +1498,13 @@ These numbers are measured in local workerd.
 import { stats } from 'durable-events';
 
 // The store of setupDurableEvents(). For another instance: stats({ store: 'orders' }).
-const { databaseSize, lastSequence, pendingDeliveries, behind, oldestBehindSince, rebuilding } = await stats();
+const { databaseSize, lastSequence, pendingDeliveries, stoppedDeliveries, behind, oldestBehindSince, rebuilding } = await stats();
 ```
 
 - `databaseSize`: the size of the database in bytes. Compare it with the limit of the instance. Then you get a warning before `save()` fails with `SQLITE_FULL`.
 - `lastSequence`: the sequence number of the last stored event.
-- `pendingDeliveries`: the number of aggregates with a delivery that is not complete. If this number does not go back to 0, each consumer of a delivery fails. Read the errors in the result of `redeliver()`.
+- `pendingDeliveries`: the number of aggregates with a delivery that is not complete. This includes the deliveries that run now. Thus a busy, healthy instance shows a value above 0.
+- `stoppedDeliveries`: the number of deliveries that wait without an active lease. Each consumer failed, an event cannot load (see [Poison events](#poison-events)), or the Worker stopped during the delivery. A healthy instance shows 0, also when it is busy. Use this value for an alert. Read the errors in the result of `redeliver()`, or in `listBehind()`.
 - `behind`: the number of consumers that are behind, counted once for each aggregate. `oldestBehindSince`: the time of the oldest first failure, or `null`. If `behind` does not go back to 0, read `listBehind()`.
 - `rebuilding`: the names of the consumers that a rebuild pauses.
 

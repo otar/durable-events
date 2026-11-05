@@ -1,5 +1,5 @@
 import { config, eventClass } from './config.js';
-import { ConsumerError, DurableEventsError, metaOf } from './errors.js';
+import { ConsumerError, DurableEventsError, metaOf, textOf } from './errors.js';
 import { EventConsumer } from './event-consumer.js';
 import { ownList, rebuild } from './events.js';
 import { callStore } from './store.js';
@@ -318,7 +318,7 @@ export async function redeliver(options = {}) {
     const { store = config.store, binding = config.binding, limit = 100, consumers } = options;
 
     if (!Number.isInteger(limit) || limit < 1) {
-        throw usage(`redeliver() needs "limit" as an integer of 1 or more, not ${limit}.`);
+        throw usage(`redeliver() needs "limit" as an integer of 1 or more, not ${textOf(limit)}.`);
     }
 
     requireConsumers('redeliver');
@@ -381,7 +381,7 @@ export async function listBehind(options = {}) {
     const { store = config.store, binding = config.binding, consumer, limit = 50, after } = options;
 
     if (!Number.isInteger(limit) || limit < 1) {
-        throw usage(`listBehind() needs "limit" as an integer of 1 or more, not ${limit}.`);
+        throw usage(`listBehind() needs "limit" as an integer of 1 or more, not ${textOf(limit)}.`);
     }
 
     let cursor = null;
@@ -413,11 +413,11 @@ export async function skip(options = {}) {
     const { store = config.store, binding = config.binding, consumer, aggregateUlid, version } = options;
 
     if (!isUlid(aggregateUlid)) {
-        throw new DurableEventsError('INVALID_ULID', `durable-events: "${aggregateUlid}" is not a valid ULID.`);
+        throw new DurableEventsError('INVALID_ULID', `durable-events: "${textOf(aggregateUlid)}" is not a valid ULID.`);
     }
 
     if (!Number.isInteger(version) || version < 1) {
-        throw usage(`skip() needs "version" as an integer of 1 or more, not ${version}.`);
+        throw usage(`skip() needs "version" as an integer of 1 or more, not ${textOf(version)}.`);
     }
 
     const name = consumer === undefined ? null : consumerName('skip', consumer);
@@ -458,11 +458,11 @@ export async function rebuild(options = {}) {
     }
 
     if (!Number.isInteger(limit) || limit < 1) {
-        throw usage(`rebuild() needs "limit" as an integer of 1 or more, not ${limit}.`);
+        throw usage(`rebuild() needs "limit" as an integer of 1 or more, not ${textOf(limit)}.`);
     }
 
     if (skipSequence !== undefined && (!Number.isInteger(skipSequence) || skipSequence < 1)) {
-        throw usage(`rebuild() needs "skip" as the sequence of the failed event, not ${skipSequence}.`);
+        throw usage(`rebuild() needs "skip" as the sequence of the failed event, not ${textOf(skipSequence)}.`);
     }
 
     const locator = { binding, name: store };
@@ -626,15 +626,15 @@ export async function replay(options = {}) {
     const { consumers, store = config.store, binding = config.binding, after = 0, until, limit = Infinity } = options;
 
     if (!Number.isInteger(after) || after < 0) {
-        throw usage(`replay() needs "after" as an integer of 0 or more, not ${after}.`);
+        throw usage(`replay() needs "after" as an integer of 0 or more, not ${textOf(after)}.`);
     }
 
     if (until !== undefined && (!Number.isInteger(until) || until < after)) {
-        throw usage(`replay() needs "until" as an integer that is not less than "after" (${after}), not ${until}.`);
+        throw usage(`replay() needs "until" as an integer that is not less than "after" (${textOf(after)}), not ${textOf(until)}.`);
     }
 
     if (limit !== Infinity && (!Number.isInteger(limit) || limit < 1)) {
-        throw usage(`replay() needs "limit" as an integer of 1 or more, not ${limit}.`);
+        throw usage(`replay() needs "limit" as an integer of 1 or more, not ${textOf(limit)}.`);
     }
 
     const filter = await replayFilter(options);
@@ -714,7 +714,7 @@ async function replayFilter({ types, aggregateUlid, until, createdFrom, createdB
             const known = typeof EventClass === 'function' && await eventClass(EventClass.name).catch(() => null);
 
             if (known !== EventClass) {
-                throw usage(`${EventClass?.name ?? EventClass} in "types" is not an event class from the events folder.`);
+                throw usage(`${textOf(EventClass?.name ?? EventClass)} in "types" is not an event class from the events folder.`);
             }
 
             names.add(EventClass.name);
@@ -726,7 +726,7 @@ async function replayFilter({ types, aggregateUlid, until, createdFrom, createdB
 
     if (aggregateUlid !== undefined) {
         if (!isUlid(aggregateUlid)) {
-            throw new DurableEventsError('INVALID_ULID', `durable-events: "${aggregateUlid}" in "aggregateUlid" is not a valid ULID.`);
+            throw new DurableEventsError('INVALID_ULID', `durable-events: "${textOf(aggregateUlid)}" in "aggregateUlid" is not a valid ULID.`);
         }
 
         filter.aggregateUlid = aggregateUlid;
@@ -743,7 +743,7 @@ async function replayFilter({ types, aggregateUlid, until, createdFrom, createdB
 
             // A year after 9999 has another text form, thus the text compare in the event store fails for it.
             if (Number.isNaN(time.getTime()) || time.getUTCFullYear() < 0 || time.getUTCFullYear() > 9999) {
-                throw usage(`replay() needs "${key}" as a Date or an ISO 8601 string from the years 0 to 9999, not ${value}.`);
+                throw usage(`replay() needs "${key}" as a Date or an ISO 8601 string from the years 0 to 9999, not ${textOf(value)}.`);
             }
 
             filter[key] = time.toISOString();
@@ -891,7 +891,7 @@ function replayConsumers(consumers) {
 
     return consumers.map((Consumer) => {
         if (!(Consumer?.prototype instanceof EventConsumer)) {
-            throw usage(`${Consumer?.name ?? Consumer} must be a class that extends EventConsumer.`);
+            throw usage(`${textOf(Consumer?.name ?? Consumer)} must be a class that extends EventConsumer.`);
         }
 
         if (Consumer.replay === false) {
@@ -917,7 +917,7 @@ function configuredNames(method, consumers) {
 
     return consumers.map((Consumer) => {
         if (!config.consumers.some((consumer) => consumer.constructor === Consumer)) {
-            throw usage(`${Consumer?.name ?? Consumer} is not a consumer of setupDurableEvents().`);
+            throw usage(`${textOf(Consumer?.name ?? Consumer)} is not a consumer of setupDurableEvents().`);
         }
 
         return Consumer.name;
@@ -966,11 +966,12 @@ function hide(target, key, value) {
 }
 
 // An error as the event store keeps it: a name and a message, without a stack or a payload.
+// textOf(), not String(): a consumer can throw any value, also a symbol or an object without a prototype.
 function errorOf(cause, consumer = undefined) {
-    const name = cause instanceof Error ? cause.name : 'Error';
-    const message = cause instanceof Error ? cause.message : String(cause);
+    const name = cause instanceof Error ? textOf(cause.name) : 'Error';
+    const message = textOf(cause instanceof Error ? cause.message : cause);
 
-    return { name: String(name), message: consumer ? `${consumer}: ${message}` : String(message) };
+    return { name, message: consumer ? `${consumer}: ${message}` : message };
 }
 
 function addActive(key, token) {
