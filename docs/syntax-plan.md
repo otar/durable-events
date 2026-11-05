@@ -835,9 +835,9 @@ Thus:
 
 Durable Object SQLite does not allow `PRAGMA user_version`. The test gave `not authorized: SQLITE_AUTH`.
 
-The event store changes its tables itself, at its first call. It reads `sqlite_master` and `PRAGMA table_info(events)`. Then it adds a missing table or a missing column. Version 0.2 added the column `schema_version` in this way. Version 0.3 added the tables `deliveries` and `forgotten`. The version after 0.3.0 adds the column `metadata`.
+Versions 0.2 and 0.3 changed the tables of older versions at the first call: they added a missing column or table. The library had no users yet. Thus, after version 0.3.0, the library removed this code. The event store makes its three tables in one transaction at its first write, and it does not change older tables.
 
-This method is sufficient while each change only adds a table or a nullable column. A change that must change existing rows needs a small migrations table that keeps the schema version. The Cloudflare documentation recommends such a table.
+If the schema changes after the first users, a small migrations table must keep the schema version. The Cloudflare documentation recommends such a table.
 
 ## 9. Library exports
 
@@ -953,6 +953,7 @@ Implemented after version 0.3.0 (not released):
 - `history(ulid, { after, until })`: the stored events of one aggregate. The RPC method `load()` had the argument `untilVersion` already.
 - `event.meta.store`: the name of the event store instance.
 - `testEvent()`, and `fromHistory()` with events from the library. With the events of `history()`, `fromHistory()` gives the state at an earlier version.
+- The removal of the code for older versions, because the library has no users yet. This code changed older tables. It also delivered without a lease for an event store of version 0.2, and it checked the field `static store` of version 0.1.
 
 Not implemented:
 

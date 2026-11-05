@@ -111,6 +111,12 @@ export function eventName(event) {
         throw usage(`${name} is not an event class from the events folder.`);
     }
 
+    // For example Object.create(otherEvent): the payload values come through the prototype, and the event store
+    // would keep only the own properties. Thus load() would give another state.
+    if (Object.getPrototypeOf(event) !== EventClass.prototype) {
+        throw usage(`this ${name} object has another object as its prototype, not ${name}.prototype. Make each event with new and its event class.`);
+    }
+
     if (!config.events && !config.loadEvent) {
         throw usage('call setupDurableEvents() before you use an aggregate.');
     }

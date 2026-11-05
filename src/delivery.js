@@ -86,25 +86,6 @@ export async function deliver({ locator, aggregateType, aggregateTypes, aggregat
 }
 
 /**
- * Gives events to the consumers without a lease, as version 0.2 did. During a deployment, a Worker of this
- * version can call an event store of version 0.2, which has no lease. Returns the number of delivered events.
- */
-export async function deliverWithoutLease(events) {
-    const failures = [];
-    const stop = await runConsumers(config.consumers, events, failures, () => false);
-
-    if (stop) {
-        throw new ConsumerError({ ...stop, failures, undelivered: events.map(metaOf) });
-    }
-
-    if (failures.length > 0) {
-        throw new ConsumerError({ ...failures[0], failures });
-    }
-
-    return events.length;
-}
-
-/**
  * Delivers the events of one aggregate that not all consumers got. Returns the number of delivered events.
  * Returns 0 if there is nothing to deliver, or if another call delivers the events now.
  * With aggregateTypes, the stored aggregate type must be one of these names.
@@ -138,6 +119,7 @@ export async function redeliverAggregate(locator, aggregateType, aggregateUlid, 
 export async function redeliver(options = {}) {
     checkOptions('redeliver', options, ['store', 'binding', 'limit']);
     const { store = 'global', binding = config.binding, limit = 100 } = options;
+    checkStore('redeliver', store);
 
     if (!Number.isInteger(limit) || limit < 1) {
         throw usage(`redeliver() needs "limit" as an integer of 1 or more, not ${limit}.`);
@@ -168,6 +150,7 @@ export async function redeliver(options = {}) {
 export async function replay(options = {}) {
     checkOptions('replay', options, ['consumers', 'store', 'binding', 'after', 'limit']);
     const { consumers, store = 'global', binding = config.binding, after = 0, limit = Infinity } = options;
+    checkStore('replay', store);
 
     if (!Number.isInteger(after) || after < 0) {
         throw usage(`replay() needs "after" as an integer of 0 or more, not ${after}.`);
@@ -321,6 +304,13 @@ function replayConsumers(consumers) {
 function requireConsumers(method) {
     if (config.consumers.length === 0) {
         throw usage(`${method}() needs consumers: without them, it would mark the events as delivered. Give the consumers to setupDurableEvents() first.`);
+    }
+}
+
+// The name of an event store instance. It is also the value of event.meta.store.
+function checkStore(method, store) {
+    if (typeof store !== 'string' || store === '') {
+        throw usage(`${method}() needs "store" as a string that is not empty.`);
     }
 }
 

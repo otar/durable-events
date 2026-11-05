@@ -20,18 +20,27 @@ This file lists the changes of each version. The format follows [Keep a Changelo
 - **Breaking**: `load()` and `start()` throw an error for a field of an aggregate with the name `withMetadata`.
 - `forget()` also erases the metadata of the events.
 - The limit of 1,900,000 bytes is for the payload and the metadata of one event together.
-- The RPC method `append()` of the event store accepts `metadata` for each event. The rows of `load()`, `ack()`, `claim()`, and `readAll()` have the column `metadata`.
+- **Breaking**: The RPC method `append()` of the event store needs `schemaVersion` and `metadata` for each event. `metadata` is JSON text or `null`. The rows of `load()`, `ack()`, `claim()`, and `readAll()` have the column `metadata`.
+
+### Removed
+
+- **Breaking**: The support for the data of older versions. The event store makes its three tables in one transaction at its first write, and it does not change the tables of an older version. An event store with the data of version 0.3 or older fails with an SQLite error.
+- **Breaking**: The delivery without a lease for an event store that runs the code of version 0.2.
+- **Breaking**: The error for the field `static store` of version 0.1. A field with the name `store` now hides the method `store()` without an error.
+
+### Fixed
+
+- `recordThat()`, `fromHistory()`, and `testEvent()` throw an error for an object with another object as its prototype, for example `Object.create(event)`. Before, the aggregate got the values of the prototype, but the event store kept only the own properties. Thus `load()` gave another state.
+- `replay()` and `redeliver()` throw an error for a `store` option that is not a string, or that is empty. Before, the consumers got this value in `event.meta.store`.
 
 ### Upgrade from 0.3 to 0.4
 
 1. In your imports and calls, replace `configure` with `setupDurableEvents`.
 2. In TypeScript, replace `ConfigureOptions` with `SetupDurableEventsOptions`.
 3. Rename each field of your aggregates with the name `withMetadata`.
-4. Deploy the new version to 100% at once, not as a gradual deployment. During a gradual deployment, a Worker of the new version can call an event store that still runs the old code. That event store ignores the metadata, and the metadata of these events is lost without an error.
+4. Delete the data of each event store of version 0.3 or older, for example the local data in `.wrangler/state`. This version cannot use this data.
 
 The options and the behavior of `setupDurableEvents()` do not change.
-
-The event store adds the column `metadata` itself, at its first call. Thus no new migration is necessary. The older events have an empty object in `event.meta.custom`.
 
 ## [0.3.0] - 2026-11-03
 

@@ -309,11 +309,11 @@ export interface AppendEvent {
     eventUlid: string;
     version: number;
     type: string;
-    schemaVersion?: number;
+    schemaVersion: number;
     /** JSON text. */
     payload: string;
     /** JSON text of meta.custom, or null if there is none. */
-    metadata?: string | null;
+    metadata: string | null;
     createdAt: string;
 }
 

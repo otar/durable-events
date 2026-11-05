@@ -220,6 +220,13 @@ describe('fromHistory() with events that have meta', () => {
         expect(() => UserAggregateRoot.fromHistory(ulid(), [new UserCreated('otar@example.com', 'hash'), forged])).toThrow('"meta" is reserved');
     });
 
+    it('rejects an object with an event as its prototype', () => {
+        const prototype = testEvent(new UserCreated('otar@example.com', 'hash'));
+
+        expect(() => UserAggregateRoot.fromHistory(ulid(), [Object.create(prototype)])).toThrow('has another object as its prototype');
+        expect(() => testEvent(Object.create(new UserCreated('otar@example.com', 'hash')))).toThrow('has another object as its prototype');
+    });
+
     it('still rejects an event from the library in recordThat()', () => {
         const user = UserAggregateRoot.fromHistory(ulid(), []);
 
