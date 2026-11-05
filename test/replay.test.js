@@ -113,7 +113,7 @@ describe('replay()', () => {
         const result = await replay({ store: name });
 
         const rows = (await storeStub(name).readAll(0, 100)).rows;
-        expect(result).toEqual({ lastSequence: rows.at(-1).sequence, events: 3 });
+        expect(result).toEqual({ lastSequence: rows.at(-1).sequence, events: 3, done: true });
 
         const expected = [
             { aggregateType: 'UserAggregateRoot', aggregateUlid: user.ulid, version: 1, type: 'UserCreated', eventUlid: rows[0].event_ulid },
@@ -141,8 +141,8 @@ describe('replay()', () => {
 
     it('returns the start for an instance without events', async () => {
         configure({ events, consumers: [Projection] });
-        expect(await replay({ store: newStore() })).toEqual({ lastSequence: 0, events: 0 });
-        expect(await replay({ store: newStore(), after: 7 })).toEqual({ lastSequence: 7, events: 0 });
+        expect(await replay({ store: newStore() })).toEqual({ lastSequence: 0, events: 0, done: true });
+        expect(await replay({ store: newStore(), after: 7 })).toEqual({ lastSequence: 7, events: 0, done: true });
         expect(seen).toEqual([]);
     });
 
@@ -189,21 +189,21 @@ describe('replay()', () => {
         configure({ events, consumers: [Projection] });
 
         const first = await replay({ store: name, limit: 2 });
-        expect(first).toEqual({ lastSequence: all[1], events: 2 });
+        expect(first).toEqual({ lastSequence: all[1], events: 2, done: false });
         expect(seen).toEqual(['Projection TaskAdded@1', 'Projection TaskAdded@2']);
 
         seen = [];
         const second = await replay({ store: name, after: first.lastSequence, limit: 2 });
-        expect(second).toEqual({ lastSequence: all[3], events: 2 });
+        expect(second).toEqual({ lastSequence: all[3], events: 2, done: false });
         expect(seen).toEqual(['Projection TaskAdded@3', 'Projection TaskAdded@4']);
 
         seen = [];
         const third = await replay({ store: name, after: second.lastSequence });
-        expect(third).toEqual({ lastSequence: all[4], events: 1 });
+        expect(third).toEqual({ lastSequence: all[4], events: 1, done: true });
         expect(seen).toEqual(['Projection TaskAdded@5']);
 
         seen = [];
-        expect(await replay({ store: name, after: third.lastSequence })).toEqual({ lastSequence: all[4], events: 0 });
+        expect(await replay({ store: name, after: third.lastSequence })).toEqual({ lastSequence: all[4], events: 0, done: true });
         expect(seen).toEqual([]);
     });
 
@@ -228,7 +228,7 @@ describe('replay()', () => {
         // The events of the failed page come again.
         failing = false;
         seen = [];
-        expect(await replay({ store: name, after: error.resumeAfter })).toEqual({ lastSequence: all[2], events: 2 });
+        expect(await replay({ store: name, after: error.resumeAfter })).toEqual({ lastSequence: all[2], events: 2, done: true });
         expect(seen).toEqual(['FailsAt TaskAdded@2', 'FailsAt TaskAdded@3']);
     });
 
@@ -247,7 +247,7 @@ describe('replay()', () => {
 
         failing = false;
         seen = [];
-        expect(await replay({ store: name, after: error.resumeAfter })).toEqual({ lastSequence: all[1000], events: 1 });
+        expect(await replay({ store: name, after: error.resumeAfter })).toEqual({ lastSequence: all[1000], events: 1, done: true });
         expect(seen).toEqual(['FailsAt TaskAdded@1001']);
     });
 
@@ -417,14 +417,15 @@ describe('forget()', () => {
         expect((await UserAggregateRoot.store(name).load(user.ulid)).email).toBe('otar@example.com');
     });
 
-    it('erases a per-aggregate class in the instance of the aggregate', async () => {
-        const note = NoteAggregateRoot.start();
-        await note.add('Secret', ['private']).save();
+    it('erases the events in the instance that store() names', async () => {
+        const note = NoteAggregateRoot.store(`note-${ulid()}`);
+        const noteUlid = ulid();
+        await note.start(noteUlid).add('Secret', ['private']).save();
 
-        expect(await NoteAggregateRoot.forget(note.ulid)).toBe(1);
+        expect(await note.forget(noteUlid)).toBe(1);
 
-        expect(await payloads(note.ulid, note.ulid)).toEqual(['{}']);
-        await expect(NoteAggregateRoot.load(note.ulid)).rejects.toMatchObject({ code: 'AGGREGATE_FORGOTTEN' });
+        await expect(note.load(noteUlid)).rejects.toMatchObject({ code: 'AGGREGATE_FORGOTTEN' });
+        expect(await NoteAggregateRoot.load(noteUlid)).toMatchObject({ version: 0 });
     });
 
     it('stops the redelivery of the events of the aggregate', async () => {

@@ -2,6 +2,62 @@
 
 This file lists the changes of each version. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Before version 1.0, a minor version can have breaking changes. **Breaking** marks them.
 
+## [Unreleased]
+
+### Added
+
+- `replay()` filters: `types` (event classes, also their former names), `aggregateUlid`, `until` (the last sequence number, included), `createdFrom`, and `createdBefore`. The event store applies them in SQL. A filter on types or on time examines at most 10,000 sequence numbers in one call to the event store.
+- `replay()` returns `done`. `false` means: call `replay()` again with `after: lastSequence`.
+- A `ConsumerError` from `replay()` has `sequence`: the sequence number of the failed event.
+- `readAll()` of the event store accepts a filter as its third argument, and returns `scannedTo`.
+- The option `store` of `configure()`: the default event store instance of the aggregate classes without `storeName`. It is also the default of `replay()`, `redeliver()`, `rebuild()`, `listBehind()`, `skip()`, and `stats()`. The default is `'global'`.
+- `static storeName = null`: each call of the class needs `store(name)`. A call without it throws an error with the code `USAGE`.
+- The function `stats({ store, binding })`. It returns the values of the RPC method `stats()` for one instance.
+- Catch-up for each consumer. If a consumer fails, the other consumers continue. The event store records the position of the failed consumer for this aggregate, in the new table `behind`. Later deliveries of the aggregate leave the consumer out. A catch-up gives it the missing events in version order, and no other consumer runs again.
+- The catch-up runs in `redeliver()` and after a later `save()` of the aggregate. The first wait is 1 minute. Each failure doubles it, up to 1 hour.
+- The option `consumers` of `redeliver()`: the catch-ups of these consumers at once, without the wait.
+- `listBehind(options)`: the consumers that are behind and the stopped deliveries, with the failed event and the last error, without payloads.
+- `skip(options)`: skips exactly one failed event, for one consumer or for all consumers of a stopped delivery.
+- `stats()` returns `behind` and `oldestBehindSince`.
+- `rebuild(options)`: makes the read model of one consumer again, from all events of one instance. `start: true` pauses the live deliveries of the consumer. After 65 seconds, the next call calls the new optional consumer method `reset({ store })` (with `reset: true`). Then it gives all events in the order of storage. When no event is left, the pause ends in the same transaction as the last read. The new table `rebuilds` keeps the state. `stats()` returns `rebuilding`, and `readAll()` returns `rebuilding`.
+- `rebuild()` calls `forget()` of the consumer again for each aggregate that `forget()` erased during a page. The event store keeps this list in the table `rebuilds` until these calls succeed.
+- `replay()` throws an error for a consumer that a rebuild pauses.
+- The RPC methods `startRebuild()`, `rebuildClaim()`, `rebuildAck()`, and `rebuildSkip()` of the event store.
+- The RPC methods `claimBehind()`, `ackBehind()`, `dueBehind()`, `listBehind()`, `skip()`, and `activeLeases()` of the event store. `ack()` accepts a report as its fifth argument. `append()`, `ack()`, and `claim()` return `behind` and `due`. `claim()` accepts the aggregate types as its third argument. The table `deliveries` gets the columns `error` and `failed_at`.
+
+### Changed
+
+- **Breaking**: This version removes the `'per-aggregate'` mode and `static defaultStore`. A class with `static defaultStore`, also an inherited one, throws an error with the code `USAGE`.
+- **Breaking**: If a consumer fails, the later consumers still get the batch. Version 0.3 stopped the delivery for all consumers, unless the consumer was independent.
+- **Breaking**: If each consumer of a batch fails, the delivery stops. The events before the first failed event count as delivered. The next delivery gives the events from the first failed event again to all consumers. Version 0.3 gave the whole batch again.
+- **Breaking**: An event that cannot load stops a delivery or a catch-up just before that event. The consumers get the events before it. Version 0.3 stopped before the page of that event.
+- **Breaking**: This version removes `static independent`. `configure()` throws an error with the code `USAGE` for a consumer with this field.
+- **Breaking**: `configure()` throws an error for two consumers with the same class name, and for a consumer class without a name. The event store keeps the position of a consumer by its class name.
+- **Breaking**: `ConsumerError.undelivered` is empty if only some consumers failed: the failed consumers catch up later. Each item of the `errors` of `redeliver()` has `consumer`.
+- **Breaking**: `stats().pendingDeliveries` does not show a failure of only some consumers. Such a failure shows in `stats().behind` and `stats().oldestBehindSince`.
+- **Breaking**: If `handleAll()` throws an error, the library gives the same events again, one event for each call, to find the failed event. `ConsumerError.event` is the failed event, and `ConsumerError.events` has only this event. Before, `event` was the first event of the batch, and `events` had all events of the batch. If each call with one event succeeds, there is no error, and `save()` does not throw. The search makes up to one more call for each event of the batch. If `forget()` erases an aggregate of the batch during the call, the error stays as in version 0.3.
+- `redeliver()` of an aggregate class also catches up each consumer that is behind for this aggregate. For a ULID of another class, it changes nothing in the event store before it throws `AGGREGATE_TYPE_MISMATCH`.
+
+### Fixed
+
+- `replay()` stopped after the last page without one more read. A `save()` could store a live event while the consumers handled the last page. Then this event could reach a consumer before an earlier replayed event of the same aggregate. Now `replay()` ends only after a read that finds no more events. This costs one more call to the event store for each complete replay.
+
+### Upgrade from 0.3
+
+1. Remove `static defaultStore = 'global'` from your aggregate classes. Nothing else changes for them.
+2. For a class with `static defaultStore = 'per-aggregate'`, replace the field with `static storeName = null`. The stored events stay in one instance for each aggregate, with the ULID as the name. Use `store(ulid)` for each call, for example `UserAggregateRoot.store(ulid).forget(ulid)`. Find each call site, also `forget()`: a call without `store()` throws an error.
+3. Remove `static independent` from your consumers. Make sure that each consumer has its own class name.
+4. Make sure that no consumer reads a read model that an earlier consumer writes. The later consumers now get the events also when an earlier consumer fails.
+5. Add `stats().behind` to your alerts. `pendingDeliveries` does not show a failure of only some consumers.
+6. Deploy to 100% at once. During the deployment, a Worker of this version can call an event store of version 0.3. After a consumer error, this Worker then stops the delivery for all consumers, as version 0.3 did.
+
+Before a rollback to version 0.3, do these steps in each event store instance. Version 0.3 does not know the tables `behind` and `rebuilds`.
+
+1. Call `rebuild({ consumer })` for each rebuild until `done` is `true`. Then make sure that `stats().rebuilding` is empty.
+2. Call `redeliver()` to deliver the stopped deliveries.
+3. Call `redeliver({ consumers: [...] })` with all consumer classes until `stats().behind` is 0.
+4. Some rows can stay, for example a poison event or a row of a removed consumer. Find them with `listBehind()`. Skip each one with `skip()`, or accept that the consumer does not get these events.
+
 ## [0.3.0] - 2026-11-03
 
 ### Added

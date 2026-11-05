@@ -1,6 +1,6 @@
 import { waitUntil } from 'cloudflare:workers';
 import { checkFormerNames, config, defaultStoreName, eventClass, eventName } from './config.js';
-import { deliver, deliverWithoutLease, markForgotten, redeliverAggregate, waitForDelivery } from './delivery.js';
+import { catchUp, deliver, deliverWithoutLease, markForgotten, redeliverAll, waitForDelivery } from './delivery.js';
 import { ConcurrencyError, ConsumerError, DurableEventsError } from './errors.js';
 import { checkPayloadSize, makeEvent, payloadOf, rebuild, schemaVersion } from './events.js';
 import { callStore } from './store.js';
@@ -17,12 +17,9 @@ const recorded = new WeakSet();
  */
 export class AggregateRoot {
     /**
-     * The event store, if the code does not name one with store() or storeName.
-     * 'global': one event store for all aggregates. 'per-aggregate': one event store for each aggregate.
+     * The name of one event store instance for all aggregates of this class. Without it, the class uses the
+     * store of configure(). null: each call needs store(name).
      */
-    static defaultStore = 'global';
-
-    /** The name of one event store instance for all aggregates of this class. It replaces defaultStore. */
     static storeName = undefined;
 
     /** Name of the Durable Object binding. The default comes from configure(). */
@@ -63,7 +60,8 @@ export class AggregateRoot {
      * The aggregate cannot save. Use unsavedEvents to see what a command records.
      */
     static fromHistory(aggregateUlid, events) {
-        const aggregate = AggregateRoot.#make(this, aggregateUlid, null);
+        // An aggregate from fromHistory() cannot save, thus it needs no event store instance.
+        const aggregate = AggregateRoot.#make(this, aggregateUlid, null, false);
 
         if (!Array.isArray(events)) {
             throw usage('fromHistory() needs an array of event objects.');
@@ -90,8 +88,8 @@ export class AggregateRoot {
     }
 
     /**
-     * Delivers the events of an aggregate that not all consumers got, for example after a consumer error.
-     * Returns the number of delivered events.
+     * Delivers the events of an aggregate that not all consumers got, for example after a consumer error:
+     * the stopped delivery, then the catch-up of each consumer that is behind. Returns the number of delivered events.
      */
     static redeliver(aggregateUlid) {
         return AggregateRoot.#redeliver(this, aggregateUlid, null);
@@ -117,7 +115,7 @@ export class AggregateRoot {
     }
 
     // A static private method works only on AggregateRoot itself, thus the class is a parameter.
-    static #make(AggregateClass, aggregateUlid, name) {
+    static #make(AggregateClass, aggregateUlid, name, needsStore = true) {
         checkClass(AggregateClass);
 
         if (!isUlid(aggregateUlid)) {
@@ -132,7 +130,7 @@ export class AggregateRoot {
         }
 
         aggregate.#ulid = aggregateUlid;
-        aggregate.#storeName = name ?? defaultStoreName(AggregateClass, aggregateUlid);
+        aggregate.#storeName = name ?? (needsStore ? defaultStoreName(AggregateClass) : null);
 
         // The delivery lease of the aggregate belongs to this token. A second save() of this object,
         // for example after a lost response, gets the lease again.
@@ -190,8 +188,14 @@ export class AggregateRoot {
         }
 
         // A delivery that runs now must not give an event to a consumer after its forget().
+        // An event store of version 0.3 has only activeLease.
         markForgotten(locator, aggregateUlid);
-        await waitForDelivery(locator, aggregateUlid, result.activeLease);
+
+        if (Array.isArray(result.activeLeases)) {
+            await waitForDelivery(locator, aggregateUlid, result.activeLeases);
+        } else {
+            await waitForDelivery(locator, aggregateUlid, [result.activeLease].filter(Boolean), 'activeLease');
+        }
 
         const failures = [];
 
@@ -213,7 +217,7 @@ export class AggregateRoot {
     static async #redeliver(AggregateClass, aggregateUlid, name) {
         const aggregate = AggregateRoot.#make(AggregateClass, aggregateUlid, name);
 
-        return redeliverAggregate(aggregate.#locator(), AggregateClass.name, aggregateUlid, aggregateTypes(AggregateClass));
+        return redeliverAll(aggregate.#locator(), AggregateClass.name, aggregateUlid, aggregateTypes(AggregateClass));
     }
 
     get ulid() {
@@ -353,15 +357,33 @@ export class AggregateRoot {
         const events = newEvents.map(({ event }) => event);
 
         if (result.delivery) {
-            await deliver({
-                locator,
-                aggregateType: this.constructor.name,
-                aggregateTypes: aggregateTypes(this.constructor),
-                aggregateUlid: this.#ulid,
-                token: this.#token,
-                delivered: result.delivery.delivered,
-                events,
-            });
+            let due;
+
+            try {
+                ({ due } = await deliver({
+                    locator,
+                    aggregateType: this.constructor.name,
+                    aggregateTypes: aggregateTypes(this.constructor),
+                    aggregateUlid: this.#ulid,
+                    token: this.#token,
+                    delivered: result.delivery.delivered,
+                    events,
+                    behind: result.behind,
+                }));
+            } catch (error) {
+                // A consumer error of this delivery does not stop the catch-ups of the other consumers.
+                if (error.due?.length > 0) {
+                    waitUntil(this.#catchUp(locator, error.due));
+                }
+
+                throw error;
+            }
+
+            // The consumers that are behind for this aggregate, after their wait: their catch-up runs after
+            // the response, one consumer after the other. An error stays in the event store for the next try.
+            if (due.length > 0) {
+                waitUntil(this.#catchUp(locator, due));
+            }
         } else if (leased && !('delivery' in result)) {
             // An event store of version 0.2 sends no delivery field, because it has no lease.
             // This occurs during a deployment, when the Durable Object still runs the old code.
@@ -370,6 +392,12 @@ export class AggregateRoot {
 
         // delivery: null. Another call holds the lease of this aggregate. It also delivers these events.
         return this;
+    }
+
+    async #catchUp(locator, names) {
+        for (const name of names) {
+            await catchUp(locator, this.constructor.name, this.#ulid, name, { aggregateTypes: aggregateTypes(this.constructor) }).catch(() => {});
+        }
     }
 
     #record(event, remember) {
@@ -476,7 +504,14 @@ function checkClass(AggregateClass) {
 
     // Version 0.1 had the field "static store". In version 0.2, store() is a method, and the field hides it.
     if (typeof AggregateClass.store !== 'function') {
-        throw usage(`${AggregateClass.name}.store is not the store() method. Version 0.2 renamed "static store" to "static defaultStore".`);
+        throw usage(`${AggregateClass.name}.store is not the store() method. Remove the field "static store". `
+            + 'For one instance for each aggregate, set static storeName = null and use store(ulid). For one instance for the class, use static storeName.');
+    }
+
+    // The 'per-aggregate' mode is removed. A class with the field must not read the default instance without an error.
+    if (AggregateClass.defaultStore !== undefined) {
+        throw usage(`${AggregateClass.name} has static defaultStore, but the library does not have this field any more. `
+            + "Remove it. For 'global', nothing else changes. For 'per-aggregate', set static storeName = null and use store(ulid).");
     }
 }
 

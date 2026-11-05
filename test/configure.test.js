@@ -1,11 +1,11 @@
 import { env } from 'cloudflare:workers';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { AggregateRoot, EventConsumer, configure, ulid } from '../src/index.js';
+import { AggregateRoot, EventConsumer, configure, redeliver, replay, stats, ulid } from '../src/index.js';
 import NoteAggregateRoot from './fixtures/aggregates/NoteAggregateRoot.js';
 import UserAggregateRoot from './fixtures/aggregates/UserAggregateRoot.js';
 import UserCreated from './fixtures/events/UserCreated.js';
 import UserMarkedActive from './fixtures/events/UserMarkedActive.js';
-import { storedEvent } from './helpers.js';
+import { expireLeases, storedEvent } from './helpers.js';
 
 const fixtureEvents = import.meta.glob('./fixtures/events/*.js', { eager: true, import: 'default' });
 
@@ -159,11 +159,14 @@ describe('Renamed events without a Vite glob', () => {
 describe('Order of the consumers', () => {
     it('follows the sorted paths of a glob, not the order of its keys', async () => {
         const order = [];
-        const make = (label) => class extends EventConsumer {
-            handle() {
-                order.push(label);
-            }
-        };
+        // A class with the label as its name: the event store keeps the name of a consumer.
+        const make = (label) => ({
+            [label]: class extends EventConsumer {
+                handle() {
+                    order.push(label);
+                }
+            },
+        })[label];
 
         // Keys in reverse order. Capital letters sort before small letters.
         const consumers = {
@@ -210,7 +213,7 @@ describe('Event store location', () => {
         const note = NoteAggregateRoot.start();
         await note.add('Text').save();
 
-        expect(calls.idFromName).toContain(note.ulid);
+        expect(calls.idFromName).toContain('global');
         expect(calls.get).toContainEqual({ locationHint: 'weur' });
         expect(calls.getByName).toEqual([]);
         expect((await NoteAggregateRoot.load(note.ulid)).notes).toEqual(['Text']);
@@ -224,7 +227,7 @@ describe('Event store location', () => {
         const note = NoteAggregateRoot.start();
         await note.add('Text').save();
 
-        expect(calls.getByName).toContain(note.ulid);
+        expect(calls.getByName).toContain('global');
         expect(calls.get).toEqual([]);
         expect(calls.idFromName).toEqual([]);
     });
@@ -251,7 +254,7 @@ describe('Event store location', () => {
 
         expect(jurisdictions).toContain('eu');
         expect(new Set(jurisdictions)).toEqual(new Set(['eu']));
-        expect(calls.getByName).toContain(note.ulid);
+        expect(calls.getByName).toContain('global');
     });
 
     it('rejects a locationHint or a jurisdiction that is not a string that is not empty', () => {
@@ -259,5 +262,53 @@ describe('Event store location', () => {
             expect(() => configure({ events: fixtureEvents, locationHint: value })).toThrow('"locationHint" must be a string');
             expect(() => configure({ events: fixtureEvents, jurisdiction: value })).toThrow('"jurisdiction" must be a string');
         }
+    });
+});
+
+describe('The store option', () => {
+    it('is the default instance of the aggregates, replay(), redeliver(), and stats()', async () => {
+        const store = `main-${ulid()}`;
+        const seen = [];
+
+        class Seen extends EventConsumer {
+            handle(event) {
+                seen.push(`${event.meta.type}@${event.meta.version}`);
+            }
+        }
+
+        configure({ events: fixtureEvents, consumers: [Seen], store });
+        const user = UserAggregateRoot.start();
+        await user.create('otar@example.com', 'hash').save();
+
+        expect((await env.EVENT_STORE.getByName(store).load(user.ulid)).rows).toHaveLength(1);
+        expect(await stats()).toMatchObject({ lastSequence: 1, pendingDeliveries: 0 });
+        expect(await stats({ store: 'another-instance' })).toMatchObject({ lastSequence: 0 });
+
+        seen.length = 0;
+        expect(await replay()).toMatchObject({ events: 1, done: true });
+        expect(seen).toEqual(['UserCreated@1']);
+
+        // A stopped delivery in the default instance.
+        const stoppedUlid = ulid();
+        await env.EVENT_STORE.getByName(store).append('UserAggregateRoot', stoppedUlid, 0, [
+            storedEvent(1, 'UserCreated', { email: 'b@example.com', passwordHash: 'hash' }),
+        ], { token: 'stopped' });
+        await expireLeases(store);
+
+        seen.length = 0;
+        expect(await redeliver()).toMatchObject({ aggregates: 1, events: 1 });
+        expect(seen).toEqual(['UserCreated@1']);
+    });
+
+    it('rejects a store that is not a string that is not empty', () => {
+        for (const value of ['', 5, {}, null]) {
+            expect(() => configure({ events: fixtureEvents, store: value })).toThrow('"store" must be the name');
+        }
+    });
+
+    it('rejects an unknown option of stats(), and a store that is not a name', async () => {
+        await expect(stats({ colour: 'red' })).rejects.toMatchObject({ code: 'USAGE' });
+        await expect(stats({ store: '' })).rejects.toMatchObject({ code: 'USAGE' });
+        await expect(redeliver({ store: null })).rejects.toMatchObject({ code: 'USAGE' });
     });
 });

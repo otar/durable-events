@@ -269,17 +269,24 @@ describe('class checks', () => {
         }
 
         const error = await caught(() => OldStyle.load(ulid()), 'USAGE');
-        expect(error.message).toContain('renamed "static store" to "static defaultStore"');
-        expect(error.message).toContain('OldStyle.store');
+        expect(error.message).toContain('OldStyle.store is not the store() method');
     });
 
-    it('throws for a defaultStore that is not known', async () => {
-        class Odd extends UserAggregateRoot {
-            static defaultStore = 'everywhere';
+    it('throws for a class with static defaultStore, also an inherited one', async () => {
+        class PerAggregate extends UserAggregateRoot {
+            static defaultStore = 'per-aggregate';
         }
 
-        const error = await caught(() => Odd.load(ulid()), 'USAGE');
-        expect(error.message).toContain("must be 'global' or 'per-aggregate'");
+        class InheritsIt extends PerAggregate {}
+
+        const error = await caught(() => PerAggregate.load(ulid()), 'USAGE');
+        expect(error.message).toContain('static defaultStore');
+        expect(error.message).toContain('storeName = null');
+
+        await caught(() => InheritsIt.load(ulid()), 'USAGE');
+        expect(() => InheritsIt.start()).toThrow('static defaultStore');
+        expect(() => InheritsIt.store('x')).toThrow('static defaultStore');
+        await caught(() => PerAggregate.forget(ulid()), 'USAGE');
     });
 });
 
@@ -297,17 +304,29 @@ describe('storeName', () => {
         expect((await NamedUserAggregateRoot.load(second)).email).toBe('b@example.com');
     });
 
-    it('wins over defaultStore', async () => {
-        class PerAggregateNamed extends UserAggregateRoot {
-            static defaultStore = 'per-aggregate';
+    it('wins over the store of configure(), and store() wins over storeName', async () => {
+        configure({ events: eventGlob(), store: 'configured' });
+
+        class WinnerAggregateRoot extends UserAggregateRoot {
             static storeName = 'winner';
         }
 
         const userUlid = ulid();
-        await PerAggregateNamed.start(userUlid).create('a@example.com', 'hash').save();
+        await WinnerAggregateRoot.start(userUlid).create('a@example.com', 'hash').save();
+        const otherUlid = ulid();
+        await WinnerAggregateRoot.store('other').start(otherUlid).create('b@example.com', 'hash').save();
 
         expect((await env.EVENT_STORE.getByName('winner').load(userUlid)).rows).toHaveLength(1);
-        expect((await env.EVENT_STORE.getByName(userUlid).load(userUlid)).rows).toHaveLength(0);
+        expect((await env.EVENT_STORE.getByName('configured').load(userUlid)).rows).toHaveLength(0);
+        expect((await env.EVENT_STORE.getByName('other').load(otherUlid)).rows).toHaveLength(1);
+    });
+
+    it('rejects a storeName that is not a string, and accepts null', async () => {
+        class NumberName extends UserAggregateRoot {
+            static storeName = 7;
+        }
+
+        expect(() => NumberName.start()).toThrow('storeName must be a string');
     });
 
     it('throws for a storeName that is not a string, or empty', async () => {
