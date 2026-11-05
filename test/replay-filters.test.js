@@ -1,7 +1,7 @@
 import { runInDurableObject } from 'cloudflare:test';
 import { env } from 'cloudflare:workers';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { ConsumerError, EventConsumer, configure, replay, ulid } from '../src/index.js';
+import { beforeEach, describe, expect, it } from 'vitest';
+import { ConsumerError, EventConsumer, replay, setupDurableEvents, ulid } from '../src/index.js';
 import TaskListAggregateRoot from './fixtures/aggregates/TaskListAggregateRoot.js';
 import UserAggregateRoot from './fixtures/aggregates/UserAggregateRoot.js';
 import TaskAdded from './fixtures/events/TaskAdded.js';
@@ -40,11 +40,7 @@ async function sequences(name) {
 
 beforeEach(() => {
     seen = [];
-    configure({ events, consumers: [Projection] });
-});
-
-afterEach(() => {
-    delete env.OLD_STORE;
+    setupDurableEvents({ events, consumers: [Projection] });
 });
 
 describe('replay() end', () => {
@@ -280,32 +276,6 @@ describe('readAll() with a filter', () => {
         for (const filter of [null, { types: [] }, { types: [1] }, { aggregateUlid: 7 }, { until: -1 }, { createdFrom: new Date() }]) {
             await expect(settle(() => storeStub(name).readAll(0, 10, filter))).rejects.toThrow(TypeError);
         }
-    });
-});
-
-describe('replay() with an event store of version 0.3', () => {
-    it('checks each row in the Worker, because the old event store ignores the filter', async () => {
-        const name = newStore();
-        const listUlid = ulid();
-        await storeStub(name).append('TaskListAggregateRoot', listUlid, 0, [added(1), storedEvent(2, 'TaskRemoved', { name: 'task 1' }), added(3), added(4)]);
-        const all = await sequences(name);
-
-        // readAll() of version 0.3 has no third parameter, and its result has no scannedTo.
-        env.OLD_STORE = {
-            getByName(store) {
-                const stub = storeStub(store);
-
-                return {
-                    async readAll(after, limit) {
-                        const { rows, complete } = await stub.readAll(after, limit);
-                        return { rows, complete };
-                    },
-                };
-            },
-        };
-
-        expect(await replay({ store: name, binding: 'OLD_STORE', types: [TaskAdded], until: all[2] })).toEqual({ lastSequence: all[2], events: 2, done: true });
-        expect(seen).toEqual(['Projection TaskAdded@1', 'Projection TaskAdded@3']);
     });
 });
 

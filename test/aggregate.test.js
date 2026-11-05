@@ -1,7 +1,7 @@
 import { runInDurableObject } from 'cloudflare:test';
 import { env } from 'cloudflare:workers';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { AggregateRoot, ConcurrencyError, ConsumerError, DurableEventsError, configure, ulid } from '../src/index.js';
+import { AggregateRoot, ConcurrencyError, ConsumerError, DurableEventsError, setupDurableEvents, ulid } from '../src/index.js';
 import NoteAggregateRoot from './fixtures/aggregates/NoteAggregateRoot.js';
 import UserAggregateRoot from './fixtures/aggregates/UserAggregateRoot.js';
 import { received } from './fixtures/consumers/RecordingConsumer.js';
@@ -17,7 +17,7 @@ class FlakyUserAggregateRoot extends UserAggregateRoot {
 const reset = () => Object.assign(new Error('Durable Object reset because its code was updated.'), { durableObjectReset: true });
 
 beforeEach(() => {
-    configure({
+    setupDurableEvents({
         events: import.meta.glob('./fixtures/events/*.js', { eager: true, import: 'default' }),
         consumers: import.meta.glob('./fixtures/consumers/*.js', { eager: true, import: 'default' }),
     });
@@ -161,6 +161,13 @@ describe('AggregateRoot', () => {
         user.recordThat(event);
         expect(() => user.recordThat(event)).toThrow('this UserCreated object is recorded already');
         expect(() => user.recordThat(user.unsavedEvents[0])).toThrow('"meta" is reserved');
+
+        // An event as the prototype: the stored payload would not have the values of the prototype.
+        expect(() => user.recordThat(Object.create(new UserCreated('other@example.com', 'hash')))).toThrow('has another object as its prototype');
+        expect(() => user.recordThat(Object.create(user.unsavedEvents[0]))).toThrow('has another object as its prototype');
+
+        // A plain object as the prototype: the class is Object, which is not in the events folder.
+        expect(() => user.recordThat(Object.create({ email: 'other@example.com' }))).toThrow('Object is not an event class from the events folder');
         expect(user.version).toBe(1);
     });
 
@@ -234,7 +241,7 @@ describe('AggregateRoot', () => {
             }
         }
 
-        configure({ events: { './events/OrderPlaced.js': OrderPlaced } });
+        setupDurableEvents({ events: { './events/OrderPlaced.js': OrderPlaced } });
         const order = await OrderAggregateRoot.load(ulid());
         expect(() => order.recordThat(new OrderPlaced())).toThrow(TypeError);
         expect(order.version).toBe(0);
@@ -399,12 +406,12 @@ describe('Retries', () => {
 });
 
 describe('EventStore', () => {
-    it('keeps the events of a class without storeName in the instance of configure()', async () => {
+    it('keeps the events of a class without storeName in the instance of setupDurableEvents()', async () => {
         const noteUlid = ulid();
         await (await NoteAggregateRoot.load(noteUlid)).add('One').add('Two').save();
         expect((await env.EVENT_STORE.getByName('global').load(noteUlid)).rows).toHaveLength(2);
 
-        configure({ events: import.meta.glob('./fixtures/events/*.js', { eager: true, import: 'default' }), store: 'main-notes' });
+        setupDurableEvents({ events: import.meta.glob('./fixtures/events/*.js', { eager: true, import: 'default' }), store: 'main-notes' });
         const otherUlid = ulid();
         await (await NoteAggregateRoot.load(otherUlid)).add('Three').save();
 
@@ -479,7 +486,7 @@ describe('EventStore', () => {
     it('accepts a retry of an append() after a lost response', async () => {
         const store = env.EVENT_STORE.getByName('global');
         const aggregateUlid = ulid();
-        const event = { eventUlid: ulid(), version: 1, type: 'UserCreated', schemaVersion: 1, payload: '{}', createdAt: new Date().toISOString() };
+        const event = { eventUlid: ulid(), version: 1, type: 'UserCreated', schemaVersion: 1, payload: '{}', metadata: null, createdAt: new Date().toISOString() };
 
         expect(await store.append('UserAggregateRoot', aggregateUlid, 0, [event])).toEqual({ stored: true, lastVersion: 1 });
         expect(await store.append('UserAggregateRoot', aggregateUlid, 0, [event])).toEqual({ stored: true, lastVersion: 1 });
@@ -492,7 +499,7 @@ describe('EventStore', () => {
     it('stores only the rest of a batch whose first part is stored already', async () => {
         const store = env.EVENT_STORE.getByName('global');
         const aggregateUlid = ulid();
-        const first = { eventUlid: ulid(), version: 1, type: 'UserCreated', schemaVersion: 1, payload: '{}', createdAt: new Date().toISOString() };
+        const first = { eventUlid: ulid(), version: 1, type: 'UserCreated', schemaVersion: 1, payload: '{}', metadata: null, createdAt: new Date().toISOString() };
         const second = { ...first, eventUlid: ulid(), version: 2, type: 'UserMarkedActive' };
 
         await store.append('UserAggregateRoot', aggregateUlid, 0, [first]);
@@ -503,7 +510,7 @@ describe('EventStore', () => {
     it('rejects a batch whose first part is not the stored event', async () => {
         const store = env.EVENT_STORE.getByName('global');
         const aggregateUlid = ulid();
-        const stored = { eventUlid: ulid(), version: 1, type: 'UserCreated', schemaVersion: 1, payload: '{}', createdAt: new Date().toISOString() };
+        const stored = { eventUlid: ulid(), version: 1, type: 'UserCreated', schemaVersion: 1, payload: '{}', metadata: null, createdAt: new Date().toISOString() };
         const other = { ...stored, eventUlid: ulid() };
         const second = { ...stored, eventUlid: ulid(), version: 2, type: 'UserMarkedActive' };
 
@@ -515,7 +522,7 @@ describe('EventStore', () => {
     it('compares all stored events of a batch, not only the last one', async () => {
         const store = env.EVENT_STORE.getByName('global');
         const aggregateUlid = ulid();
-        const first = { eventUlid: ulid(), version: 1, type: 'UserCreated', schemaVersion: 1, payload: '{}', createdAt: new Date().toISOString() };
+        const first = { eventUlid: ulid(), version: 1, type: 'UserCreated', schemaVersion: 1, payload: '{}', metadata: null, createdAt: new Date().toISOString() };
         const second = { ...first, eventUlid: ulid(), version: 2, type: 'UserMarkedActive' };
         const other = { ...first, eventUlid: ulid() };
 

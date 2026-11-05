@@ -11,6 +11,7 @@ const EVENTS_TABLE = `
         schema_version INTEGER NOT NULL DEFAULT 1,
         payload        TEXT    NOT NULL,
         created_at     TEXT    NOT NULL,
+        metadata       TEXT,
         UNIQUE (aggregate_ulid, version)
     )
 `;
@@ -76,7 +77,7 @@ const REBUILDS_TABLE = `
     ) WITHOUT ROWID
 `;
 
-const COLUMNS = 'event_ulid, aggregate_type, version, type, schema_version, payload, created_at';
+const COLUMNS = 'event_ulid, aggregate_type, version, type, schema_version, payload, created_at, metadata';
 
 // One RPC result can have a maximum of 32 MiB. A page stays far below it.
 const PAGE_BYTES = 16 * 1024 * 1024;
@@ -143,7 +144,7 @@ export class EventStore extends DurableObject {
         checkBatch(expectedVersion, events);
         this.#tables(true);
 
-        // A caller of version 0.2 sends no token. It delivers its events itself.
+        // Without consumers, save() sends no token. Then the event store records no delivery.
         const token = options?.token;
         const sql = this.ctx.storage.sql;
 
@@ -189,16 +190,16 @@ export class EventStore extends DurableObject {
 
             for (const event of events.slice(first)) {
                 sql.exec(
-                    'INSERT INTO events (event_ulid, aggregate_type, aggregate_ulid, version, type, schema_version, payload, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+                    'INSERT INTO events (event_ulid, aggregate_type, aggregate_ulid, version, type, schema_version, payload, created_at, metadata) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
                     event.eventUlid,
                     aggregateType,
                     aggregateUlid,
                     event.version,
                     event.type,
-                    // A caller of version 0.1 sends no schema version. It has no upcasters, thus version 1 is correct.
-                    event.schemaVersion ?? 1,
+                    event.schemaVersion,
                     event.payload,
                     event.createdAt,
+                    event.metadata,
                 );
             }
 
@@ -751,9 +752,9 @@ export class EventStore extends DurableObject {
     }
 
     /**
-     * Erases the payloads of all events of an aggregate. The versions stay, thus the aggregate cannot start again.
+     * Erases the payloads and the metadata of all events of an aggregate. The versions stay, thus the aggregate cannot start again.
      * With aggregateTypes, the stored aggregate type must be one of these names.
-     * activeLease is the token of a delivery that runs now. That delivery stops at its next ack().
+     * activeLeases are the tokens of the delivery and the catch-ups that run now. They stop at their next report.
      */
     forget(aggregateUlid, aggregateTypes = undefined) {
         this.#tables(true);
@@ -767,26 +768,11 @@ export class EventStore extends DurableObject {
             }
 
             const { count } = sql.exec('SELECT COUNT(*) AS count FROM events WHERE aggregate_ulid = ?', aggregateUlid).one();
-            sql.exec("UPDATE events SET payload = '{}' WHERE aggregate_ulid = ?", aggregateUlid);
+            sql.exec("UPDATE events SET payload = '{}', metadata = NULL WHERE aggregate_ulid = ?", aggregateUlid);
             sql.exec('INSERT OR IGNORE INTO forgotten (aggregate_ulid, forgotten_at) VALUES (?, ?)', aggregateUlid, new Date().toISOString());
 
-            // activeLease is for a Worker of version 0.3. activeLeases also has the leases of the catch-ups.
-            const activeLease = this.#forgetDelivery(aggregateUlid);
-
-            return { forgotten: true, events: count, activeLease, activeLeases: this.#activeLeases(aggregateUlid, activeLease) };
+            return { forgotten: true, events: count, activeLeases: this.#activeLeases(aggregateUlid, this.#forgetDelivery(aggregateUlid)) };
         });
-    }
-
-    /**
-     * Returns the token of the delivery that runs now for a forgotten aggregate, or null.
-     * forget() of a Worker of version 0.3 calls it until the delivery ends.
-     */
-    activeLease(aggregateUlid) {
-        if (!this.#tables(false)) {
-            return null;
-        }
-
-        return this.ctx.storage.transactionSync(() => this.#forgetDelivery(aggregateUlid));
     }
 
     /**
@@ -1055,8 +1041,8 @@ export class EventStore extends DurableObject {
 
         if (!row) {
             // Without a row, the events before the batch are delivered. The batch itself is not: an earlier try
-            // without a token (no consumers, or an event store of version 0.2) can have stored it. If a delivery
-            // got the batch already, the consumers get it again: delivery is at least once.
+            // without a token can have stored it, for example a save() before setupDurableEvents() added consumers.
+            // If a delivery got the batch already, the consumers get it again: delivery is at least once.
             sql.exec('INSERT INTO deliveries (aggregate_ulid, delivered, lease, lease_until) VALUES (?, ?, ?, ?)', aggregateUlid, expectedVersion, token, now + LEASE_MS);
             return { delivered: expectedVersion };
         }
@@ -1323,47 +1309,26 @@ export class EventStore extends DurableObject {
         return this.ctx.storage.sql.exec('SELECT 1 FROM forgotten WHERE aggregate_ulid = ?', aggregateUlid).toArray().length > 0;
     }
 
-    // Makes the tables if create is true, and changes the tables of older versions. Returns false if there is no events table.
+    // Makes the five tables in one transaction if create is true. Returns false if there is no events table.
     #tables(create) {
         if (this.#ready) {
             return true;
         }
 
         const sql = this.ctx.storage.sql;
-        const tables = new Set(sql.exec("SELECT name FROM sqlite_master WHERE type = 'table'").toArray().map(({ name }) => name));
 
-        if (!tables.has('events')) {
+        if (sql.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'events'").toArray().length === 0) {
             if (!create) {
                 return false;
             }
 
-            sql.exec(EVENTS_TABLE);
-        } else if (!sql.exec('PRAGMA table_info(events)').toArray().some((column) => column.name === 'schema_version')) {
-            // A table of version 0.1 has no schema_version column. Its events have schema version 1.
-            sql.exec('ALTER TABLE events ADD COLUMN schema_version INTEGER NOT NULL DEFAULT 1');
-        }
-
-        // Version 0.2 has no deliveries table. Without a row, all its events count as delivered.
-        if (!tables.has('deliveries')) {
-            sql.exec(DELIVERIES_TABLE);
-        }
-
-        if (!tables.has('forgotten')) {
-            sql.exec(FORGOTTEN_TABLE);
-        }
-
-        // Version 0.3 has no tables behind and rebuilds, and its deliveries table has no error columns.
-        if (!tables.has('behind')) {
-            sql.exec(BEHIND_TABLE);
-        }
-
-        if (!tables.has('rebuilds')) {
-            sql.exec(REBUILDS_TABLE);
-        }
-
-        if (!sql.exec('PRAGMA table_info(deliveries)').toArray().some((column) => column.name === 'error')) {
-            sql.exec('ALTER TABLE deliveries ADD COLUMN error TEXT');
-            sql.exec('ALTER TABLE deliveries ADD COLUMN failed_at TEXT');
+            this.ctx.storage.transactionSync(() => {
+                sql.exec(EVENTS_TABLE);
+                sql.exec(DELIVERIES_TABLE);
+                sql.exec(FORGOTTEN_TABLE);
+                sql.exec(BEHIND_TABLE);
+                sql.exec(REBUILDS_TABLE);
+            });
         }
 
         this.#ready = true;
@@ -1382,7 +1347,7 @@ function page(cursor, limit = Infinity) {
 
     for (const row of cursor) {
         // RPC can send a string as UTF-16: 2 bytes for each character. 1 KB is for the other columns.
-        bytes += 2 * row.payload.length + 1024;
+        bytes += 2 * (row.payload.length + (row.metadata?.length ?? 0)) + 1024;
 
         if (rows.length > 0 && (bytes > PAGE_BYTES || rows.length >= limit)) {
             return { rows, complete: false };
@@ -1415,7 +1380,11 @@ function checkBatch(expectedVersion, events) {
             }
         }
 
-        if (event.schemaVersion !== undefined && !(Number.isInteger(event.schemaVersion) && event.schemaVersion >= 1)) {
+        if (event.metadata !== null && typeof event.metadata !== 'string') {
+            throw new TypeError(`durable-events: event ${index} of the batch has metadata that is not a string or null.`);
+        }
+
+        if (!(Number.isInteger(event.schemaVersion) && event.schemaVersion >= 1)) {
             throw new TypeError(`durable-events: event ${index} of the batch has schema version ${event.schemaVersion}. A schema version is an integer of 1 or more.`);
         }
     }

@@ -1,7 +1,7 @@
 import { runInDurableObject } from 'cloudflare:test';
 import { env } from 'cloudflare:workers';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { ConsumerError, EventConsumer, configure, listBehind, rebuild, redeliver, skip, stats, ulid } from '../src/index.js';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { ConsumerError, EventConsumer, listBehind, rebuild, redeliver, setupDurableEvents, skip, stats, ulid } from '../src/index.js';
 import UserAggregateRoot from './fixtures/aggregates/UserAggregateRoot.js';
 import TaskListAggregateRoot from './fixtures/aggregates/TaskListAggregateRoot.js';
 import { behindRows, deliveryRows, expireLeases, expireRetries, storedEvent } from './helpers.js';
@@ -49,11 +49,7 @@ const of = (name) => seen.filter((item) => item.startsWith(`${name} `));
 beforeEach(() => {
     seen = [];
     down.clear();
-    configure({ events, consumers: [Projection, Search] });
-});
-
-afterEach(() => {
-    delete env.OLD_STORE;
+    setupDurableEvents({ events, consumers: [Projection, Search] });
 });
 
 describe('A failed consumer', () => {
@@ -95,7 +91,7 @@ describe('A failed consumer', () => {
     it('fails at the exact event, also in the middle of a batch', async () => {
         const name = newStore();
         const Picky = consumer('Picky', new Set([2]));
-        configure({ events, consumers: [Projection, Picky] });
+        setupDurableEvents({ events, consumers: [Projection, Picky] });
 
         const user = users(name).start();
         await user.create('otar@example.com', 'hash').markActive().save().catch(() => {});
@@ -313,7 +309,7 @@ describe('skip()', () => {
     it('skips exactly the failed event of a consumer, and the catch-up continues after it', async () => {
         const name = newStore();
         const Picky = consumer('Picky', new Set([1]));
-        configure({ events, consumers: [Projection, Picky] });
+        setupDurableEvents({ events, consumers: [Projection, Picky] });
         const user = users(name).start();
         await user.create('otar@example.com', 'hash').markActive().save().catch(() => {});
 
@@ -411,76 +407,14 @@ describe('stats()', () => {
     });
 });
 
-describe('configure()', () => {
+describe('setupDurableEvents()', () => {
     it('rejects two consumers with the same class name, and a consumer without a name', () => {
         const First = consumer('Same');
         const Second = consumer('Same');
         const Anonymous = [class extends EventConsumer {}][0];
 
-        expect(() => configure({ events, consumers: [First, Second] })).toThrow('the same class name Same');
-        expect(() => configure({ events, consumers: [Anonymous] })).toThrow('needs a class name');
-    });
-});
-
-describe('An event store of version 0.3', () => {
-    it('stops the delivery for all consumers when one consumer fails, because it has no table behind', async () => {
-        const name = newStore();
-
-        // The results of version 0.3 have no behind and no due.
-        env.OLD_STORE = {
-            getByName(store) {
-                const stub = storeStub(store);
-
-                return new Proxy({}, {
-                    get(target, method) {
-                        if (method === 'then') {
-                            return undefined;
-                        }
-
-                        return async (...args) => {
-                            const { behind, due, ...result } = await stub[method](...args);
-                            return result;
-                        };
-                    },
-                });
-            },
-        };
-
-        class OldUserAggregateRoot extends UserAggregateRoot {
-            static binding = 'OLD_STORE';
-            static storeName = name;
-            static formerNames = ['UserAggregateRoot'];
-        }
-
-        down.add('Search');
-        const error = await OldUserAggregateRoot.start().create('otar@example.com', 'hash').save().catch((caught) => caught);
-
-        expect(error).toBeInstanceOf(ConsumerError);
-        expect(error.undelivered.map((meta) => meta.version)).toEqual([1]);
-        expect(await behindRows(name)).toEqual([]);
-        expect(await deliveryRows(name)).toHaveLength(1);
-    });
-});
-
-describe('The table behind', () => {
-    it('is made in an event store that has the tables of version 0.3', async () => {
-        const name = newStore();
-
-        await runInDurableObject(storeStub(name), (instance, state) => {
-            state.storage.sql.exec(`CREATE TABLE events (sequence INTEGER PRIMARY KEY, event_ulid TEXT NOT NULL, aggregate_type TEXT NOT NULL,
-                aggregate_ulid TEXT NOT NULL, version INTEGER NOT NULL, type TEXT NOT NULL, schema_version INTEGER NOT NULL DEFAULT 1,
-                payload TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE (aggregate_ulid, version))`);
-            state.storage.sql.exec(`CREATE TABLE deliveries (aggregate_ulid TEXT PRIMARY KEY, delivered INTEGER NOT NULL, lease TEXT,
-                lease_until INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID`);
-            state.storage.sql.exec('CREATE TABLE forgotten (aggregate_ulid TEXT PRIMARY KEY, forgotten_at TEXT NOT NULL) WITHOUT ROWID');
-            state.storage.sql.exec("INSERT INTO deliveries VALUES ('01JC0000000000000000000000', 0, NULL, 0)");
-        });
-
-        expect(await stats({ store: name })).toMatchObject({ behind: 0, pendingDeliveries: 1 });
-
-        const columns = await runInDurableObject(storeStub(name), (instance, state) =>
-            state.storage.sql.exec('PRAGMA table_info(deliveries)').toArray().map((column) => column.name));
-        expect(columns).toEqual(['aggregate_ulid', 'delivered', 'lease', 'lease_until', 'error', 'failed_at']);
+        expect(() => setupDurableEvents({ events, consumers: [First, Second] })).toThrow('the same class name Same');
+        expect(() => setupDurableEvents({ events, consumers: [Anonymous] })).toThrow('needs a class name');
     });
 });
 
@@ -503,7 +437,7 @@ describe('Review fixes', () => {
 
         // Another request runs the catch-up of Search and has page 1. Then a rebuild of Search starts.
         expect(await storeStub(name).claimBehind(listUlid, 'Search', 'other', true)).toMatchObject({ claimed: true });
-        configure({ events, consumers: [Projection, Search] });
+        setupDurableEvents({ events, consumers: [Projection, Search] });
         await rebuild({ store: name, consumer: Search, start: true });
 
         // The report of page 1 gets no page 2, and the lease is free.
@@ -514,7 +448,7 @@ describe('Review fixes', () => {
     it('give each consumer its own catch-ups in a sweep, also when one consumer has many old rows', async () => {
         const name = newStore();
         const Index = consumer('Index');
-        configure({ events, consumers: [Projection, Search, Index] });
+        setupDurableEvents({ events, consumers: [Projection, Search, Index] });
 
         down.add('Search');
         for (let index = 0; index < 3; index++) {
@@ -536,39 +470,10 @@ describe('Review fixes', () => {
         expect((await behindRows(name)).filter((row) => row.consumer === 'Index')).toEqual([]);
     });
 
-    it('make redeliver() return the stopped deliveries when the event store has no dueBehind(), as in version 0.3', async () => {
-        const name = newStore();
-        await backlog(name, 1);
-
-        env.OLD_STORE = {
-            getByName(store) {
-                const stub = storeStub(store);
-
-                return new Proxy({}, {
-                    get(target, method) {
-                        if (method === 'then') {
-                            return undefined;
-                        }
-
-                        if (method === 'dueBehind') {
-                            return async () => {
-                                throw new TypeError('The RPC receiver does not implement "dueBehind".');
-                            };
-                        }
-
-                        return (...args) => stub[method](...args);
-                    },
-                });
-            },
-        };
-
-        expect(await redeliver({ store: name, binding: 'OLD_STORE' })).toEqual({ aggregates: 1, events: 1, errors: [] });
-    });
-
     it('start the due catch-ups after a save() whose delivery has a consumer error', async () => {
         const name = newStore();
         const Index = consumer('Index');
-        configure({ events, consumers: [Projection, Search, Index] });
+        setupDurableEvents({ events, consumers: [Projection, Search, Index] });
 
         down.add('Search');
         const user = users(name).start();
@@ -616,7 +521,7 @@ describe('Review fixes', () => {
         const name = newStore();
         const ProjectionAt2 = consumer('ProjectionAt2', new Set([2]));
         const SearchAt3 = consumer('SearchAt3', new Set([3]));
-        configure({ events, consumers: [ProjectionAt2, SearchAt3] });
+        setupDurableEvents({ events, consumers: [ProjectionAt2, SearchAt3] });
 
         const listUlid = await backlog(name, 3);
         const { errors } = await redeliver({ store: name });
@@ -650,7 +555,7 @@ describe('Review fixes', () => {
         const name = newStore();
         const EarlyFail = consumer('EarlyFail', new Set([10]));
         const LateFail = consumer('LateFail', new Set([120]));
-        configure({ events, consumers: [EarlyFail, LateFail] });
+        setupDurableEvents({ events, consumers: [EarlyFail, LateFail] });
 
         await backlog(name, 150);
         const { errors } = await redeliver({ store: name });

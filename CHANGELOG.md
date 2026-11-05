@@ -6,11 +6,16 @@ This file lists the changes of each version. The format follows [Keep a Changelo
 
 ### Added
 
+- `withMetadata(metadata)` on an aggregate, and `event.meta.custom`. Metadata is data about a command, for example the actor or the request ID. `withMetadata()` adds it to each later event of the aggregate object. The event store keeps it apart from the payload, in the new column `metadata` of the `events` table.
+- `AggregateRoot.history(ulid, { after, until })`, and `history()` of `store(name)`. They return the stored events of one aggregate as a frozen array, after the upcasters.
+- `event.meta.store`: the name of the event store instance of the event.
+- `testEvent(event, meta)`: for tests, an event with `meta`, the same as a consumer gets it.
+- `fromHistory()` accepts events from the library: from `testEvent()`, `history()`, or `unsavedEvents`. Such an event keeps its `eventUlid`, `store`, `createdAt`, and `custom`. Thus `fromHistory()` with the events of `history()` gives the state at an earlier version.
 - `replay()` filters: `types` (event classes, also their former names), `aggregateUlid`, `until` (the last sequence number, included), `createdFrom`, and `createdBefore`. The event store applies them in SQL. A filter on types or on time examines at most 10,000 sequence numbers in one call to the event store.
 - `replay()` returns `done`. `false` means: call `replay()` again with `after: lastSequence`.
 - A `ConsumerError` from `replay()` has `sequence`: the sequence number of the failed event.
 - `readAll()` of the event store accepts a filter as its third argument, and returns `scannedTo`.
-- The option `store` of `configure()`: the default event store instance of the aggregate classes without `storeName`. It is also the default of `replay()`, `redeliver()`, `rebuild()`, `listBehind()`, `skip()`, and `stats()`. The default is `'global'`.
+- The option `store` of `setupDurableEvents()`: the default event store instance of the aggregate classes without `storeName`. It is also the default of `replay()`, `redeliver()`, `rebuild()`, `listBehind()`, `skip()`, and `stats()`. The default is `'global'`.
 - `static storeName = null`: each call of the class needs `store(name)`. A call without it throws an error with the code `USAGE`.
 - The function `stats({ store, binding })`. It returns the values of the RPC method `stats()` for one instance.
 - Catch-up for each consumer. If a consumer fails, the other consumers continue. The event store records the position of the failed consumer for this aggregate, in the new table `behind`. Later deliveries of the aggregate leave the consumer out. A catch-up gives it the missing events in version order, and no other consumer runs again.
@@ -23,40 +28,51 @@ This file lists the changes of each version. The format follows [Keep a Changelo
 - `rebuild()` calls `forget()` of the consumer again for each aggregate that `forget()` erased during a page. The event store keeps this list in the table `rebuilds` until these calls succeed.
 - `replay()` throws an error for a consumer that a rebuild pauses.
 - The RPC methods `startRebuild()`, `rebuildClaim()`, `rebuildAck()`, and `rebuildSkip()` of the event store.
-- The RPC methods `claimBehind()`, `ackBehind()`, `dueBehind()`, `listBehind()`, `skip()`, and `activeLeases()` of the event store. `ack()` accepts a report as its fifth argument. `append()`, `ack()`, and `claim()` return `behind` and `due`. `claim()` accepts the aggregate types as its third argument. The table `deliveries` gets the columns `error` and `failed_at`.
+- The RPC methods `claimBehind()`, `ackBehind()`, `dueBehind()`, `listBehind()`, `skip()`, and `activeLeases()` of the event store. `ack()` accepts a report as its fifth argument. `append()`, `ack()`, and `claim()` return `behind` and `due`. `claim()` accepts the aggregate types as its third argument. The table `deliveries` has the columns `error` and `failed_at`.
 
 ### Changed
 
+- **Breaking**: `configure()` has the new name `setupDurableEvents()`. The type `ConfigureOptions` has the new name `SetupDurableEventsOptions`. The library does not export the old names.
+- The error messages use the name `setupDurableEvents()`.
+- **Breaking**: `event.meta` has the new properties `store` and `custom`. A test that compares all of `event.meta` with `toEqual()` must include them.
+- **Breaking**: `load()` and `start()` throw an error for a field of an aggregate with the name `withMetadata`.
+- `forget()` also erases the metadata of the events.
+- The limit of 1,900,000 bytes is for the payload and the metadata of one event together.
+- **Breaking**: The RPC method `append()` of the event store needs `schemaVersion` and `metadata` for each event. `metadata` is JSON text or `null`. The rows of `load()`, `ack()`, `claim()`, and `readAll()` have the column `metadata`.
 - **Breaking**: This version removes the `'per-aggregate'` mode and `static defaultStore`. A class with `static defaultStore`, also an inherited one, throws an error with the code `USAGE`.
 - **Breaking**: If a consumer fails, the later consumers still get the batch. Version 0.3 stopped the delivery for all consumers, unless the consumer was independent.
 - **Breaking**: If each consumer of a batch fails, the delivery stops. The events before the first failed event count as delivered. The next delivery gives the events from the first failed event again to all consumers. Version 0.3 gave the whole batch again.
 - **Breaking**: An event that cannot load stops a delivery or a catch-up just before that event. The consumers get the events before it. Version 0.3 stopped before the page of that event.
-- **Breaking**: This version removes `static independent`. `configure()` throws an error with the code `USAGE` for a consumer with this field.
-- **Breaking**: `configure()` throws an error for two consumers with the same class name, and for a consumer class without a name. The event store keeps the position of a consumer by its class name.
+- **Breaking**: This version removes `static independent`. `setupDurableEvents()` throws an error with the code `USAGE` for a consumer with this field.
+- **Breaking**: `setupDurableEvents()` throws an error for two consumers with the same class name, and for a consumer class without a name. The event store keeps the position of a consumer by its class name.
 - **Breaking**: `ConsumerError.undelivered` is empty if only some consumers failed: the failed consumers catch up later. Each item of the `errors` of `redeliver()` has `consumer`.
 - **Breaking**: `stats().pendingDeliveries` does not show a failure of only some consumers. Such a failure shows in `stats().behind` and `stats().oldestBehindSince`.
 - **Breaking**: If `handleAll()` throws an error, the library gives the same events again, one event for each call, to find the failed event. `ConsumerError.event` is the failed event, and `ConsumerError.events` has only this event. Before, `event` was the first event of the batch, and `events` had all events of the batch. If each call with one event succeeds, there is no error, and `save()` does not throw. The search makes up to one more call for each event of the batch. If `forget()` erases an aggregate of the batch during the call, the error stays as in version 0.3.
+- **Breaking**: The RPC method `forget()` of the event store returns `activeLeases`, and the RPC method `activeLease()` is removed.
 - `redeliver()` of an aggregate class also catches up each consumer that is behind for this aggregate. For a ULID of another class, it changes nothing in the event store before it throws `AGGREGATE_TYPE_MISMATCH`.
+
+### Removed
+
+- **Breaking**: The support for the data of older versions. The event store makes its five tables in one transaction at its first write, and it does not change the tables of an older version. An event store with the data of version 0.3 or older fails with an SQLite error.
+- **Breaking**: The delivery without a lease for an event store that runs the code of version 0.2.
+- **Breaking**: The error for the field `static store` of version 0.1. A field with the name `store` now hides the method `store()` without an error.
 
 ### Fixed
 
+- `recordThat()`, `fromHistory()`, and `testEvent()` throw an error for an object with another object as its prototype, for example `Object.create(event)`. Before, the aggregate got the values of the prototype, but the event store kept only the own properties. Thus `load()` gave another state.
+- The functions with the options `store` and `binding` throw an error for a value that is not a string, or that is empty. Before, the call used another instance, and the consumers got this value in `event.meta.store`.
 - `replay()` stopped after the last page without one more read. A `save()` could store a live event while the consumers handled the last page. Then this event could reach a consumer before an earlier replayed event of the same aggregate. Now `replay()` ends only after a read that finds no more events. This costs one more call to the event store for each complete replay.
 
-### Upgrade from 0.3
+### Upgrade from 0.3 to 0.4
 
-1. Remove `static defaultStore = 'global'` from your aggregate classes. Nothing else changes for them.
-2. For a class with `static defaultStore = 'per-aggregate'`, replace the field with `static storeName = null`. The stored events stay in one instance for each aggregate, with the ULID as the name. Use `store(ulid)` for each call, for example `UserAggregateRoot.store(ulid).forget(ulid)`. Find each call site, also `forget()`: a call without `store()` throws an error.
-3. Remove `static independent` from your consumers. Make sure that each consumer has its own class name.
-4. Make sure that no consumer reads a read model that an earlier consumer writes. The later consumers now get the events also when an earlier consumer fails.
-5. Add `stats().behind` to your alerts. `pendingDeliveries` does not show a failure of only some consumers.
-6. Deploy to 100% at once. During the deployment, a Worker of this version can call an event store of version 0.3. After a consumer error, this Worker then stops the delivery for all consumers, as version 0.3 did.
-
-Before a rollback to version 0.3, do these steps in each event store instance. Version 0.3 does not know the tables `behind` and `rebuilds`.
-
-1. Call `rebuild({ consumer })` for each rebuild until `done` is `true`. Then make sure that `stats().rebuilding` is empty.
-2. Call `redeliver()` to deliver the stopped deliveries.
-3. Call `redeliver({ consumers: [...] })` with all consumer classes until `stats().behind` is 0.
-4. Some rows can stay, for example a poison event or a row of a removed consumer. Find them with `listBehind()`. Skip each one with `skip()`, or accept that the consumer does not get these events.
+1. In your imports and calls, replace `configure` with `setupDurableEvents`.
+2. In TypeScript, replace `ConfigureOptions` with `SetupDurableEventsOptions`.
+3. Rename each field of your aggregates with the name `withMetadata`.
+4. Delete the data of each event store of version 0.3 or older, for example the local data in `.wrangler/state`. This version cannot use this data.
+5. Remove `static defaultStore = 'global'` from your aggregate classes. For a class with `static defaultStore = 'per-aggregate'`, set `static storeName = null`, and use `store(ulid)` for each call, for example `UserAggregateRoot.store(ulid).forget(ulid)`. A call without `store()` throws an error.
+6. Remove `static independent` from your consumers. Make sure that each consumer has its own class name.
+7. Make sure that no consumer reads a read model that an earlier consumer writes. The later consumers now get the events also when an earlier consumer fails.
+8. Add `stats().behind` to your alerts. `pendingDeliveries` does not show a failure of only some consumers.
 
 ## [0.3.0] - 2026-11-03
 
@@ -175,6 +191,7 @@ The event store adds the column `schema_version` itself. The events of version 0
 - A retry of `append()` after a lost response does not store the events two times.
 - One `save()` at a time for one aggregate object. An event that `recordThat()` adds during `save()` stays for the next `save()`.
 
+[Unreleased]: https://github.com/otar/durable-events/compare/v0.3.0...HEAD
 [0.3.0]: https://github.com/otar/durable-events/compare/a583443...v0.3.0
 [0.2.0]: https://github.com/otar/durable-events/compare/4664d85...a583443
 [0.1.0]: https://github.com/otar/durable-events/commits/4664d85

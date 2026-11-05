@@ -5,14 +5,15 @@ import {
     DurableEventsError,
     EventConsumer,
     EventStore,
-    configure,
     isUlid,
     redeliver,
     listBehind,
     rebuild,
     replay,
+    setupDurableEvents,
     skip,
     stats,
+    testEvent,
     ulid,
 } from '../../src/index.js';
 import type { Recorded, Stats } from '../../src/index.js';
@@ -76,11 +77,11 @@ class BatchProjection extends EventConsumer {
 
 export class Store extends EventStore {}
 
-configure({ events: {}, consumers: [ProfileProjection, BatchProjection], binding: 'EVENT_STORE', store: 'main' });
-configure({ events: (name: string) => import(`./${name}.js`), consumers: {}, locationHint: 'weur', jurisdiction: 'eu' });
+setupDurableEvents({ events: {}, consumers: [ProfileProjection, BatchProjection], binding: 'EVENT_STORE', store: 'main' });
+setupDurableEvents({ events: (name: string) => import(`./${name}.js`), consumers: {}, locationHint: 'weur', jurisdiction: 'eu' });
 
 // @ts-expect-error unknown option
-configure({ events: {}, unknown: true });
+setupDurableEvents({ events: {}, unknown: true });
 
 export async function run(id: string): Promise<void> {
     const user: UserAggregateRoot = await UserAggregateRoot.load(id);
@@ -120,6 +121,42 @@ export async function run(id: string): Promise<void> {
 
     // @ts-expect-error an event is an object
     user.recordThat('text');
+}
+
+export async function readHistory(id: string): Promise<void> {
+    const events: readonly Recorded[] = await UserAggregateRoot.history(id, { after: 1, until: 5 });
+    const named: readonly Recorded[] = await UserAggregateRoot.store('t').history(id);
+    const atVersion: UserAggregateRoot = UserAggregateRoot.fromHistory(id, events);
+    const store: string = events[0].meta.store;
+    const actor: unknown = events[0].meta.custom.actorUlid;
+
+    const user = await UserAggregateRoot.load(id);
+    const chained: UserAggregateRoot = user.withMetadata({ actorUlid: id, requestId: 'abc' }).rename('Ada');
+    await chained.save();
+
+    const event: Recorded<UserRegistered> = testEvent(new UserRegistered('Ada'), { aggregateUlid: id, version: 2, custom: { actorUlid: id } });
+    const name: string = event.name;
+
+    console.log(named, atVersion, store, actor, name);
+
+    // @ts-expect-error history() has no option "limit"
+    await UserAggregateRoot.history(id, { limit: 5 });
+
+    // @ts-expect-error testEvent() takes the type from the class
+    testEvent(new UserRegistered('Ada'), { type: 'Other' });
+
+    // @ts-expect-error metadata is an object
+    user.withMetadata('text');
+
+    // An interface type has no index signature. withMetadata() and testEvent() accept it.
+    interface RequestContext {
+        actorUlid: string;
+        requestId: string;
+    }
+
+    const context: RequestContext = { actorUlid: id, requestId: 'abc' };
+    user.withMetadata(context);
+    testEvent(new UserRegistered('Ada'), { custom: context });
 }
 
 export async function handle(id: string): Promise<void> {

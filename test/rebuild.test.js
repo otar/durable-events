@@ -1,7 +1,7 @@
 import { runInDurableObject } from 'cloudflare:test';
 import { env } from 'cloudflare:workers';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { ConsumerError, EventConsumer, configure, rebuild, redeliver, replay, stats, ulid } from '../src/index.js';
+import { ConsumerError, EventConsumer, rebuild, redeliver, replay, setupDurableEvents, stats, ulid } from '../src/index.js';
 import UserAggregateRoot from './fixtures/aggregates/UserAggregateRoot.js';
 import { behindRows, expirePauses, faultyBinding, storedEvent } from './helpers.js';
 
@@ -66,7 +66,7 @@ beforeEach(() => {
     resets = [];
     forgets = [];
     failAt.clear();
-    configure({ events, consumers: [Rebuilt, Other, NoReset, Mailer] });
+    setupDurableEvents({ events, consumers: [Rebuilt, Other, NoReset, Mailer] });
 });
 
 describe('rebuild()', () => {
@@ -194,7 +194,7 @@ describe('rebuild()', () => {
             }
         }
 
-        configure({ events, consumers: [FlakyReset] });
+        setupDurableEvents({ events, consumers: [FlakyReset] });
         await rebuild({ store: name, consumer: FlakyReset, start: true, reset: true });
         await expirePauses(name);
 
@@ -219,7 +219,7 @@ describe('rebuild()', () => {
             reset() {}
         }
 
-        configure({ events, consumers: [Other, Search] });
+        setupDurableEvents({ events, consumers: [Other, Search] });
         await users(name).start().create('a@example.com', 'hash').save().catch(() => {});
         expect(await behindRows(name)).toHaveLength(1);
 
@@ -254,7 +254,7 @@ describe('rebuild()', () => {
             }
         }
 
-        configure({ events, consumers: [Erasing] });
+        setupDurableEvents({ events, consumers: [Erasing] });
         await rebuild({ store: name, consumer: Erasing, start: true });
         await expirePauses(name);
 
@@ -285,8 +285,8 @@ describe('rebuild()', () => {
     });
 });
 
-describe('The table rebuilds', () => {
-    it('is made in an event store of an earlier version', async () => {
+describe('The tables', () => {
+    it('are made in one transaction at the first write', async () => {
         const name = newStore();
         await users(name).start().create('a@example.com', 'hash').save();
 
@@ -346,7 +346,7 @@ describe('Review fixes of rebuild()', () => {
             }
         }
 
-        configure({ events, consumers: [Erasing] });
+        setupDurableEvents({ events, consumers: [Erasing] });
         await rebuild({ store: name, consumer: Erasing, start: true });
         await expirePauses(name);
 
@@ -378,7 +378,7 @@ describe('Review fixes of rebuild()', () => {
             }
         }
 
-        configure({ events, consumers: [Erasing] });
+        setupDurableEvents({ events, consumers: [Erasing] });
         await rebuild({ store: name, consumer: Erasing, start: true });
         await expirePauses(name);
 

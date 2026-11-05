@@ -1,6 +1,6 @@
 import { env } from 'cloudflare:workers';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { AggregateRoot, EventConsumer, configure, redeliver, replay, stats, ulid } from '../src/index.js';
+import { AggregateRoot, EventConsumer, redeliver, replay, setupDurableEvents, stats, ulid } from '../src/index.js';
 import NoteAggregateRoot from './fixtures/aggregates/NoteAggregateRoot.js';
 import UserAggregateRoot from './fixtures/aggregates/UserAggregateRoot.js';
 import UserCreated from './fixtures/events/UserCreated.js';
@@ -10,30 +10,30 @@ import { expireLeases, storedEvent } from './helpers.js';
 const fixtureEvents = import.meta.glob('./fixtures/events/*.js', { eager: true, import: 'default' });
 
 beforeEach(() => {
-    configure({ events: fixtureEvents });
+    setupDurableEvents({ events: fixtureEvents });
 });
 
 afterEach(() => {
     delete env.FAKE;
 });
 
-describe('configure()', () => {
+describe('setupDurableEvents()', () => {
     it('needs the events option', () => {
-        expect(() => configure()).toThrow('needs the "events" option');
+        expect(() => setupDurableEvents()).toThrow('needs the "events" option');
     });
 
     it('rejects a class name that is not the file name', () => {
-        expect(() => configure({ events: { './events/UserRemoved.js': UserCreated } })).toThrow('named UserRemoved');
+        expect(() => setupDurableEvents({ events: { './events/UserRemoved.js': UserCreated } })).toThrow('named UserRemoved');
     });
 
     it('rejects a consumer that does not extend EventConsumer', () => {
         class Mailer {}
-        expect(() => configure({ events: {}, consumers: [Mailer] })).toThrow('Mailer must be a class that extends EventConsumer');
+        expect(() => setupDurableEvents({ events: {}, consumers: [Mailer] })).toThrow('Mailer must be a class that extends EventConsumer');
 
         // A Vite glob without import: 'default' gives modules, not classes.
         const modules = { './consumers/Mailer.js': { default: Mailer } };
-        expect(() => configure({ events: {}, consumers: modules })).toThrow("the consumer ./consumers/Mailer.js must be a class that extends EventConsumer. For a Vite glob, use import.meta.glob('./folder/*.js', { eager: true, import: 'default' })");
-        expect(() => configure({ events: {}, consumers: [undefined] })).toThrow('the consumer 0 must be a class that extends EventConsumer');
+        expect(() => setupDurableEvents({ events: {}, consumers: modules })).toThrow("the consumer ./consumers/Mailer.js must be a class that extends EventConsumer. For a Vite glob, use import.meta.glob('./folder/*.js', { eager: true, import: 'default' })");
+        expect(() => setupDurableEvents({ events: {}, consumers: [undefined] })).toThrow('the consumer 0 must be a class that extends EventConsumer');
     });
 
     it('rejects upcasters that are not an array of functions', () => {
@@ -41,7 +41,7 @@ describe('configure()', () => {
             static upcasters = 'not an array';
         }
 
-        expect(() => configure({ events: { './events/TaskAdded.js': TaskAdded } })).toThrow('TaskAdded.upcasters must be an array of functions');
+        expect(() => setupDurableEvents({ events: { './events/TaskAdded.js': TaskAdded } })).toThrow('TaskAdded.upcasters must be an array of functions');
     });
 
     it('rejects a former name that another event uses', () => {
@@ -51,11 +51,11 @@ describe('configure()', () => {
         }
 
         const events = { './events/TaskAdded.js': TaskAdded, './events/TaskCreated.js': TaskCreated };
-        expect(() => configure({ events })).toThrow('TaskCreated.formerNames has TaskAdded, but another event uses this name');
+        expect(() => setupDurableEvents({ events })).toThrow('TaskCreated.formerNames has TaskAdded, but another event uses this name');
     });
 
     it('loads the event classes with a function', async () => {
-        configure({ events: (name) => import(`./fixtures/events/${name}.js`) });
+        setupDurableEvents({ events: (name) => import(`./fixtures/events/${name}.js`) });
 
         const userUlid = ulid();
         await (await UserAggregateRoot.load(userUlid)).create('otar@example.com', 'hash').markActive().save();
@@ -66,7 +66,7 @@ describe('configure()', () => {
     });
 });
 
-describe('configure() options', () => {
+describe('setupDurableEvents() options', () => {
     it('rejects an unknown option, and keeps the configuration', async () => {
         const received = [];
 
@@ -76,8 +76,8 @@ describe('configure() options', () => {
             }
         }
 
-        configure({ events: fixtureEvents, consumers: [Recorder] });
-        expect(() => configure({ events: fixtureEvents, consumer: [] })).toThrow('has no option "consumer"');
+        setupDurableEvents({ events: fixtureEvents, consumers: [Recorder] });
+        expect(() => setupDurableEvents({ events: fixtureEvents, consumer: [] })).toThrow('has no option "consumer"');
 
         // The failed call did not replace the consumers.
         await NoteAggregateRoot.start().add('Text').save();
@@ -85,13 +85,13 @@ describe('configure() options', () => {
     });
 
     it('needs the name of the binding, not the binding object', () => {
-        expect(() => configure({ events: fixtureEvents, binding: env.EVENT_STORE })).toThrow('not the binding object');
-        expect(() => configure({ events: fixtureEvents, binding: '' })).toThrow('"binding" must be the name of a Durable Object binding');
-        expect(() => configure({ events: fixtureEvents, binding: 'EVENT_STORE' })).not.toThrow();
+        expect(() => setupDurableEvents({ events: fixtureEvents, binding: env.EVENT_STORE })).toThrow('not the binding object');
+        expect(() => setupDurableEvents({ events: fixtureEvents, binding: '' })).toThrow('"binding" must be the name of a Durable Object binding');
+        expect(() => setupDurableEvents({ events: fixtureEvents, binding: 'EVENT_STORE' })).not.toThrow();
     });
 
     it('rejects an array of events', () => {
-        expect(() => configure({ events: [UserCreated] })).toThrow('"events" must be a Vite glob object or a function');
+        expect(() => setupDurableEvents({ events: [UserCreated] })).toThrow('"events" must be a Vite glob object or a function');
     });
 
     it('rejects two files with the same name in a glob, and names both paths', () => {
@@ -101,13 +101,13 @@ describe('configure() options', () => {
         Object.defineProperty(Second, 'name', { value: 'UserCreated' });
 
         const events = { './events/a/UserCreated.js': First, './events/b/UserCreated.js': Second };
-        expect(() => configure({ events })).toThrow(/\.\/events\/a\/UserCreated\.js and \.\/events\/b\/UserCreated\.js give the same event name UserCreated/);
+        expect(() => setupDurableEvents({ events })).toThrow(/\.\/events\/a\/UserCreated\.js and \.\/events\/b\/UserCreated\.js give the same event name UserCreated/);
     });
 
     it('rejects an arrow function as the default export', () => {
         // The name comes from the variable, but an arrow function is not a class.
         const UserCreated = () => {};
-        expect(() => configure({ events: { './events/UserCreated.js': UserCreated } })).toThrow('must have one class, named UserCreated');
+        expect(() => setupDurableEvents({ events: { './events/UserCreated.js': UserCreated } })).toThrow('must have one class, named UserCreated');
     });
 
     it('rejects formerNames with the current class name', () => {
@@ -115,7 +115,7 @@ describe('configure() options', () => {
             static formerNames = ['TaskRemoved'];
         }
 
-        expect(() => configure({ events: { './events/TaskRemoved.js': TaskRemoved } })).toThrow('TaskRemoved.formerNames has the current name');
+        expect(() => setupDurableEvents({ events: { './events/TaskRemoved.js': TaskRemoved } })).toThrow('TaskRemoved.formerNames has the current name');
     });
 });
 
@@ -132,7 +132,7 @@ describe('Renamed events without a Vite glob', () => {
         env.EVENT_STORE.getByName('global').append('ListAggregateRoot', aggregateUlid, 0, [storedEvent(1, type, payload)]);
 
     beforeEach(() => {
-        configure({ events: (name) => import(`./fixtures/renamed-events/${name}.js`) });
+        setupDurableEvents({ events: (name) => import(`./fixtures/renamed-events/${name}.js`) });
     });
 
     it('loads a stored event with a former name as the renamed class', async () => {
@@ -176,7 +176,7 @@ describe('Order of the consumers', () => {
             './consumers/A.js': make('A'),
         };
 
-        configure({ events: fixtureEvents, consumers });
+        setupDurableEvents({ events: fixtureEvents, consumers });
         await NoteAggregateRoot.start().add('Text').save();
         expect(order).toEqual(['A', 'B', 'a', 'b']);
     });
@@ -208,7 +208,7 @@ describe('Event store location', () => {
     it('gives the locationHint to get() with the id of the name', async () => {
         const { namespace, calls } = fakeNamespace();
         env.FAKE = namespace;
-        configure({ events: fixtureEvents, binding: 'FAKE', locationHint: 'weur' });
+        setupDurableEvents({ events: fixtureEvents, binding: 'FAKE', locationHint: 'weur' });
 
         const note = NoteAggregateRoot.start();
         await note.add('Text').save();
@@ -222,7 +222,7 @@ describe('Event store location', () => {
     it('calls getByName() without a locationHint', async () => {
         const { namespace, calls } = fakeNamespace();
         env.FAKE = namespace;
-        configure({ events: fixtureEvents, binding: 'FAKE' });
+        setupDurableEvents({ events: fixtureEvents, binding: 'FAKE' });
 
         const note = NoteAggregateRoot.start();
         await note.add('Text').save();
@@ -247,7 +247,7 @@ describe('Event store location', () => {
             },
         };
 
-        configure({ events: fixtureEvents, binding: 'FAKE', jurisdiction: 'eu' });
+        setupDurableEvents({ events: fixtureEvents, binding: 'FAKE', jurisdiction: 'eu' });
 
         const note = NoteAggregateRoot.start();
         await note.add('Text').save();
@@ -259,8 +259,8 @@ describe('Event store location', () => {
 
     it('rejects a locationHint or a jurisdiction that is not a string that is not empty', () => {
         for (const value of ['', 5, {}, null, true]) {
-            expect(() => configure({ events: fixtureEvents, locationHint: value })).toThrow('"locationHint" must be a string');
-            expect(() => configure({ events: fixtureEvents, jurisdiction: value })).toThrow('"jurisdiction" must be a string');
+            expect(() => setupDurableEvents({ events: fixtureEvents, locationHint: value })).toThrow('"locationHint" must be a string');
+            expect(() => setupDurableEvents({ events: fixtureEvents, jurisdiction: value })).toThrow('"jurisdiction" must be a string');
         }
     });
 });
@@ -276,7 +276,7 @@ describe('The store option', () => {
             }
         }
 
-        configure({ events: fixtureEvents, consumers: [Seen], store });
+        setupDurableEvents({ events: fixtureEvents, consumers: [Seen], store });
         const user = UserAggregateRoot.start();
         await user.create('otar@example.com', 'hash').save();
 
@@ -302,7 +302,7 @@ describe('The store option', () => {
 
     it('rejects a store that is not a string that is not empty', () => {
         for (const value of ['', 5, {}, null]) {
-            expect(() => configure({ events: fixtureEvents, store: value })).toThrow('"store" must be the name');
+            expect(() => setupDurableEvents({ events: fixtureEvents, store: value })).toThrow('"store" must be the name');
         }
     });
 

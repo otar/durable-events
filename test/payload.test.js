@@ -1,7 +1,7 @@
 import { runInDurableObject } from 'cloudflare:test';
 import { env } from 'cloudflare:workers';
 import { beforeEach, describe, expect, it } from 'vitest';
-import { AggregateRoot, DurableEventsError, EventConsumer, configure, ulid } from '../src/index.js';
+import { AggregateRoot, DurableEventsError, EventConsumer, setupDurableEvents, ulid } from '../src/index.js';
 import { storedEvent } from './helpers.js';
 
 // The events and the consumer of this file. The payload of Payload is whatever the test gives it.
@@ -67,7 +67,7 @@ class PayloadAggregateRoot extends AggregateRoot {
 }
 
 beforeEach(() => {
-    configure({ events, consumers: [Recorder] });
+    setupDurableEvents({ events, consumers: [Recorder] });
     received.length = 0;
 });
 

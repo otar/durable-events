@@ -1,7 +1,7 @@
 import { runInDurableObject } from 'cloudflare:test';
 import { env } from 'cloudflare:workers';
 import { beforeEach, describe, expect, it } from 'vitest';
-import { ConsumerError, EventConsumer, configure, replay, ulid } from '../src/index.js';
+import { ConsumerError, EventConsumer, replay, setupDurableEvents, ulid } from '../src/index.js';
 import NoteAggregateRoot from './fixtures/aggregates/NoteAggregateRoot.js';
 import TaskListAggregateRoot from './fixtures/aggregates/TaskListAggregateRoot.js';
 import UserAggregateRoot from './fixtures/aggregates/UserAggregateRoot.js';
@@ -95,7 +95,7 @@ beforeEach(() => {
     failing = false;
 
     // Without consumers, a save() delivers nothing. Each test sets the consumers that it needs.
-    configure({ events });
+    setupDurableEvents({ events });
 });
 
 describe('replay()', () => {
@@ -109,16 +109,16 @@ describe('replay()', () => {
         await list.add('Write tests').save();
         await user.markActive().save();
 
-        configure({ events, consumers: [Recorder, Projection] });
+        setupDurableEvents({ events, consumers: [Recorder, Projection] });
         const result = await replay({ store: name });
 
         const rows = (await storeStub(name).readAll(0, 100)).rows;
         expect(result).toEqual({ lastSequence: rows.at(-1).sequence, events: 3, done: true });
 
         const expected = [
-            { aggregateType: 'UserAggregateRoot', aggregateUlid: user.ulid, version: 1, type: 'UserCreated', eventUlid: rows[0].event_ulid },
-            { aggregateType: 'TaskListAggregateRoot', aggregateUlid: list.ulid, version: 1, type: 'TaskAdded', eventUlid: rows[1].event_ulid },
-            { aggregateType: 'UserAggregateRoot', aggregateUlid: user.ulid, version: 2, type: 'UserMarkedActive', eventUlid: rows[2].event_ulid },
+            { aggregateType: 'UserAggregateRoot', aggregateUlid: user.ulid, version: 1, type: 'UserCreated', eventUlid: rows[0].event_ulid, store: name, custom: {} },
+            { aggregateType: 'TaskListAggregateRoot', aggregateUlid: list.ulid, version: 1, type: 'TaskAdded', eventUlid: rows[1].event_ulid, store: name, custom: {} },
+            { aggregateType: 'UserAggregateRoot', aggregateUlid: user.ulid, version: 2, type: 'UserMarkedActive', eventUlid: rows[2].event_ulid, store: name, custom: {} },
         ];
 
         expect(metas.map(({ createdAt, ...meta }) => meta)).toEqual(expected);
@@ -132,7 +132,7 @@ describe('replay()', () => {
         const listUlid = ulid();
         await storeStub(name).append('TodoListAggregateRoot', listUlid, 0, [storedEvent(1, 'TaskAdded', { name: 'Old', priority: 'low' }, 3)]);
 
-        configure({ events, consumers: [Recorder] });
+        setupDurableEvents({ events, consumers: [Recorder] });
         await replay({ store: name });
 
         expect(metas.map((meta) => meta.aggregateType)).toEqual(['TodoListAggregateRoot']);
@@ -140,7 +140,7 @@ describe('replay()', () => {
     });
 
     it('returns the start for an instance without events', async () => {
-        configure({ events, consumers: [Projection] });
+        setupDurableEvents({ events, consumers: [Projection] });
         expect(await replay({ store: newStore() })).toEqual({ lastSequence: 0, events: 0, done: true });
         expect(await replay({ store: newStore(), after: 7 })).toEqual({ lastSequence: 7, events: 0, done: true });
         expect(seen).toEqual([]);
@@ -150,7 +150,7 @@ describe('replay()', () => {
         const name = newStore();
         await UserAggregateRoot.store(name).start().create('otar@example.com', 'hash').save();
 
-        configure({ events, consumers: [Projection, Mailer] });
+        setupDurableEvents({ events, consumers: [Projection, Mailer] });
         await replay({ store: name });
         expect(seen).toEqual(['Projection UserCreated@1']);
 
@@ -158,11 +158,11 @@ describe('replay()', () => {
         await expect(replay({ store: name, consumers: [Mailer] })).rejects.toThrow('replay = false');
     });
 
-    it('runs only the consumers of the option, also a class that configure() does not list', async () => {
+    it('runs only the consumers of the option, also a class that setupDurableEvents() does not list', async () => {
         const name = newStore();
         await UserAggregateRoot.store(name).start().create('otar@example.com', 'hash').save();
 
-        configure({ events, consumers: [Projection] });
+        setupDurableEvents({ events, consumers: [Projection] });
         await replay({ store: name, consumers: [Unlisted] });
         expect(seen).toEqual(['Unlisted UserCreated@1']);
 
@@ -186,7 +186,7 @@ describe('replay()', () => {
         }
 
         const all = await sequences(name);
-        configure({ events, consumers: [Projection] });
+        setupDurableEvents({ events, consumers: [Projection] });
 
         const first = await replay({ store: name, limit: 2 });
         expect(first).toEqual({ lastSequence: all[1], events: 2, done: false });
@@ -216,7 +216,7 @@ describe('replay()', () => {
         }
 
         const all = await sequences(name);
-        configure({ events, consumers: [FailsAt] });
+        setupDurableEvents({ events, consumers: [FailsAt] });
         failing = true;
         FailsAt.failVersion = 3;
 
@@ -237,7 +237,7 @@ describe('replay()', () => {
         await seedLarge(name);
         const all = await sequences(name);
 
-        configure({ events, consumers: [FailsAt] });
+        setupDurableEvents({ events, consumers: [FailsAt] });
         failing = true;
         FailsAt.failVersion = 1001;
 
@@ -255,7 +255,7 @@ describe('replay()', () => {
         const name = newStore();
         await seedLarge(name);
 
-        configure({ events, consumers: [Batcher] });
+        setupDurableEvents({ events, consumers: [Batcher] });
         expect(await replay({ store: name })).toMatchObject({ events: 1001 });
         expect(seen).toEqual(['Batcher 1000', 'Batcher 1']);
 
@@ -275,7 +275,7 @@ describe('replay()', () => {
         await gone.markActive().save();
         await users.forget(gone.ulid);
 
-        configure({ events, consumers: [Recorder] });
+        setupDurableEvents({ events, consumers: [Recorder] });
         const result = await replay({ store: name });
 
         expect(result.events).toBe(1);
@@ -299,7 +299,7 @@ describe('replay()', () => {
             }
         }
 
-        configure({ events, consumers: [Payloads] });
+        setupDurableEvents({ events, consumers: [Payloads] });
         await replay({ store: name });
 
         expect(payloadsSeen).toEqual([
@@ -310,7 +310,7 @@ describe('replay()', () => {
     });
 
     it('rejects options that are not valid', async () => {
-        configure({ events, consumers: [Projection] });
+        setupDurableEvents({ events, consumers: [Projection] });
 
         await expect(replay({ store: newStore(), colour: 'red' })).rejects.toMatchObject({ code: 'USAGE' });
         await expect(replay({ store: newStore(), colour: 'red' })).rejects.toThrow('no option "colour"');
@@ -319,6 +319,10 @@ describe('replay()', () => {
         await expect(replay({ store: newStore(), limit: 0 })).rejects.toMatchObject({ code: 'USAGE' });
         await expect(replay({ store: newStore(), limit: 1.5 })).rejects.toMatchObject({ code: 'USAGE' });
         await expect(replay(null)).rejects.toMatchObject({ code: 'USAGE' });
+
+        for (const store of [null, '', 123]) {
+            await expect(replay({ store })).rejects.toThrow('replay() needs "store" as a string that is not empty');
+        }
     });
 });
 
@@ -368,7 +372,7 @@ describe('forget()', () => {
             }
         }
 
-        configure({ events, consumers: [ForgetA, ForgetB] });
+        setupDurableEvents({ events, consumers: [ForgetA, ForgetB] });
         await users.forget(user.ulid);
 
         expect(seen).toEqual([`ForgetA UserAggregateRoot ${user.ulid}`, `ForgetB UserAggregateRoot ${user.ulid}`]);
@@ -392,7 +396,7 @@ describe('forget()', () => {
             }
         }
 
-        configure({ events, consumers: [BrokenForget, LaterForget] });
+        setupDurableEvents({ events, consumers: [BrokenForget, LaterForget] });
         const error = await users.forget(user.ulid).catch((caught) => caught);
 
         expect(error).toBeInstanceOf(ConsumerError);
@@ -439,7 +443,7 @@ describe('forget()', () => {
             }
         }
 
-        configure({ events, consumers: [AlwaysFails] });
+        setupDurableEvents({ events, consumers: [AlwaysFails] });
         await expect(user.create('otar@example.com', 'hash').save()).rejects.toBeInstanceOf(ConsumerError);
         expect(await users.redeliver(user.ulid).catch(() => -1)).toBe(-1);
         expect((await deliveryRows(name)).length).toBe(1);

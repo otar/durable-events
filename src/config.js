@@ -22,16 +22,16 @@ const GLOB_HINT = " For a Vite glob, use import.meta.glob('./folder/*.js', { eag
  * Gives the event classes, the consumers, and the event store options to the library.
  * A second call replaces all options of the first call.
  */
-export function configure(options = {}) {
+export function setupDurableEvents(options = {}) {
     if (options === null || typeof options !== 'object') {
-        throw usage('configure() needs an object with the options.');
+        throw usage('setupDurableEvents() needs an object with the options.');
     }
 
     // A typo in an option name must not turn off a part of the library without an error.
     const unknown = Object.keys(options).find((key) => !OPTIONS.includes(key));
 
     if (unknown !== undefined) {
-        throw usage(`configure() has no option "${unknown}". The options are ${OPTIONS.join(', ')}.`);
+        throw usage(`setupDurableEvents() has no option "${unknown}". The options are ${OPTIONS.join(', ')}.`);
     }
 
     const { events, consumers = [], binding = 'EVENT_STORE', store = 'global', locationHint, jurisdiction } = options;
@@ -47,7 +47,7 @@ export function configure(options = {}) {
     }
 
     if (typeof events !== 'function' && (events === null || typeof events !== 'object')) {
-        throw usage('configure() needs the "events" option.');
+        throw usage('setupDurableEvents() needs the "events" option.');
     }
 
     if (Array.isArray(events)) {
@@ -135,8 +135,14 @@ export function eventName(event) {
         throw usage(`${name} is not an event class from the events folder.`);
     }
 
+    // For example Object.create(otherEvent): the payload values come through the prototype, and the event store
+    // would keep only the own properties. Thus load() would give another state.
+    if (Object.getPrototypeOf(event) !== EventClass.prototype) {
+        throw usage(`this ${name} object has another object as its prototype, not ${name}.prototype. Make each event with new and its event class.`);
+    }
+
     if (!config.events && !config.loadEvent) {
-        throw usage('call configure() before you use an aggregate.');
+        throw usage('call setupDurableEvents() before you use an aggregate.');
     }
 
     return name;
@@ -155,7 +161,7 @@ export async function eventClass(name) {
     }
 
     if (!config.loadEvent) {
-        throw usage('call configure() before you use an aggregate.');
+        throw usage('call setupDurableEvents() before you use an aggregate.');
     }
 
     if (!loadedEvents.has(name)) {

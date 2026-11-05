@@ -22,16 +22,14 @@ const forgotten = new Set();
 /**
  * Gives the events of one aggregate to the consumers, in version order, while the caller holds the
  * delivery lease. All consumers that are not behind have the events up to version `delivered`. `events` are
- * the events after it that the caller has in memory. `behind` are the consumers that the delivery leaves out,
- * or undefined for an event store of version 0.3. `loadError`: an event after `events` cannot load.
+ * the events after it that the caller has in memory. `behind` are the consumers that the delivery leaves out.
+ * `loadError`: an event after `events` cannot load.
  * Returns the number of delivered events, and the consumers whose catch-up can start now.
  */
 export async function deliver({ locator, aggregateType, aggregateTypes, aggregateUlid, token, delivered, events, behind, loadError = null }) {
     const key = keyOf(locator, aggregateUlid);
     const isForgotten = () => forgotten.has(key);
 
-    // An event store of version 0.3 has no table behind. Then a consumer error stops the delivery for all consumers.
-    const isolated = Array.isArray(behind);
     const failures = [];
     let left = new Set(behind ?? []);
     let due = [];
@@ -55,10 +53,10 @@ export async function deliver({ locator, aggregateType, aggregateTypes, aggregat
             if (batch.length > 0) {
                 const consumers = config.consumers.filter((consumer) => !left.has(consumer.constructor.name));
                 const failed = [];
-                const stop = await runConsumers(consumers, batch, failed, isForgotten, isolated);
+                await runConsumers(consumers, batch, failed, isForgotten, true);
 
-                if (stop || (failed.length > 0 && failed.length >= consumers.length)) {
-                    throw stopError(batch, failures, failed, stop, delivered);
+                if (failed.length > 0 && failed.length >= consumers.length) {
+                    throw stopError(batch, failures, failed);
                 }
 
                 if (failed.length > 0) {
@@ -93,10 +91,8 @@ export async function deliver({ locator, aggregateType, aggregateTypes, aggregat
             // After forget(), this ack() frees the lease, and the event store gives no more events.
             const result = await callStore(locator, 'ack', aggregateUlid, token, version, false, ...(report ? [report] : []));
 
-            if (isolated && Array.isArray(result.behind)) {
-                left = new Set(result.behind);
-                due = result.due ?? [];
-            }
+            left = new Set(result.behind);
+            due = result.due;
 
             // No rows: the delivery is complete. Not owned: another call has the lease now, and it delivers the rest.
             if (!result.owned || result.rows.length === 0 || isForgotten()) {
@@ -104,15 +100,15 @@ export async function deliver({ locator, aggregateType, aggregateTypes, aggregat
             }
 
             delivered = version;
-            ({ events: batch, error: loadError } = await loadRows(result.rows, aggregateType, aggregateUlid, aggregateTypes));
+            ({ events: batch, error: loadError } = await loadRows(result.rows, locator.name, aggregateType, aggregateUlid, aggregateTypes));
         }
     } catch (error) {
         // Free the lease at once, so that the next save() or redeliver() can deliver these events again.
         // After a stop, all consumers of the round have the events before the first failed event.
         // If this call also fails, the lease expires after one minute.
         const position = Math.max(delivered, error.stopAt ?? delivered);
-        const report = isolated ? [{ error: errorOf(error instanceof ConsumerError ? error.cause : error, error.consumer) }] : [];
-        const released = await callStore(locator, 'ack', aggregateUlid, token, position, true, ...report).catch(() => null);
+        const report = { error: errorOf(error instanceof ConsumerError ? error.cause : error, error.consumer) };
+        const released = await callStore(locator, 'ack', aggregateUlid, token, position, true, report).catch(() => null);
         hide(error, 'due', Array.isArray(released?.due) ? released.due : due);
         throw error;
     } finally {
@@ -128,12 +124,11 @@ export async function deliver({ locator, aggregateType, aggregateTypes, aggregat
     return { count, due };
 }
 
-// The error when each consumer of a round fails, or when a consumer fails without isolation (version 0.3).
-// With isolation, each consumer handled the events before its own failed event. Thus all of them have the
-// events before the first failed event, and the cursor moves to just before it (stopAt).
-function stopError(batch, failures, failed, stop, delivered) {
-    const first = stop ?? failed.reduce((earliest, failure) => (failure.event.meta.version < earliest.event.meta.version ? failure : earliest));
-    const stopAt = stop ? delivered : first.event.meta.version - 1;
+// The error when each consumer of a round fails. Each consumer handled the events before its own failed event.
+// Thus all of them have the events before the first failed event, and the cursor moves to just before it (stopAt).
+function stopError(batch, failures, failed) {
+    const first = failed.reduce((earliest, failure) => (failure.event.meta.version < earliest.event.meta.version ? failure : earliest));
+    const stopAt = first.event.meta.version - 1;
     const error = new ConsumerError({
         ...first,
         failures: [...failures, ...failed],
@@ -141,21 +136,6 @@ function stopError(batch, failures, failed, stop, delivered) {
     });
 
     return hide(error, 'stopAt', stopAt);
-}
-
-/**
- * Gives events to the consumers without a lease, as version 0.2 did. During a deployment, a Worker of this
- * version can call an event store of version 0.2, which has no lease. Returns the number of delivered events.
- */
-export async function deliverWithoutLease(events) {
-    const failures = [];
-    const stop = await runConsumers(config.consumers, events, failures, () => false);
-
-    if (stop) {
-        throw new ConsumerError({ ...stop, failures, undelivered: events.map(metaOf) });
-    }
-
-    return events.length;
 }
 
 /**
@@ -225,7 +205,7 @@ async function redeliverShared(locator, aggregateType, aggregateUlid, aggregateT
         throw mismatchError(aggregateUlid, claim.mismatch, aggregateType);
     }
 
-    const behind = claim.behind ?? [];
+    const behind = claim.behind;
 
     if (!claim.claimed) {
         return { count: 0, behind };
@@ -235,10 +215,9 @@ async function redeliverShared(locator, aggregateType, aggregateUlid, aggregateT
         let loaded;
 
         try {
-            loaded = await loadRows(claim.rows, aggregateType, aggregateUlid, aggregateTypes);
+            loaded = await loadRows(claim.rows, locator.name, aggregateType, aggregateUlid, aggregateTypes);
         } catch (error) {
-            const report = Array.isArray(claim.behind) ? [{ error: errorOf(error) }] : [];
-            await callStore(locator, 'ack', aggregateUlid, token, claim.delivered, true, ...report).catch(() => {});
+            await callStore(locator, 'ack', aggregateUlid, token, claim.delivered, true, { error: errorOf(error) }).catch(() => {});
             throw error;
         }
 
@@ -268,7 +247,7 @@ async function redeliverShared(locator, aggregateType, aggregateUlid, aggregateT
 export async function catchUp(locator, aggregateType, aggregateUlid, name, { force = false, aggregateTypes } = {}) {
     const consumer = config.consumers.find((item) => item.constructor.name === name);
 
-    // A consumer that is not in configure() any more keeps its rows, but it gets no events.
+    // A consumer that is not in setupDurableEvents() any more keeps its rows, but it gets no events.
     if (!consumer) {
         return 0;
     }
@@ -294,7 +273,7 @@ export async function catchUp(locator, aggregateType, aggregateUlid, name, { for
 
     try {
         while (result.rows.length > 0 && !isForgotten()) {
-            const { events, error: loadError } = await loadRows(result.rows, aggregateType, aggregateUlid, aggregateTypes);
+            const { events, error: loadError } = await loadRows(result.rows, locator.name, aggregateType, aggregateUlid, aggregateTypes);
             const failure = events.length > 0 ? await callConsumer(consumer, events, isForgotten) : null;
 
             if (failure) {
@@ -361,18 +340,7 @@ export async function redeliver(options = {}) {
 
     const force = names !== null;
     const failed = new Set();
-    let due;
-
-    try {
-        due = await callStore(locator, 'dueBehind', limit, names ?? config.consumers.map((consumer) => consumer.constructor.name), force);
-    } catch (error) {
-        // An event store of version 0.3, during a deployment, has no table behind, thus no catch-up to run.
-        if (String(error?.message).includes('dueBehind')) {
-            return result;
-        }
-
-        throw error;
-    }
+    const due = await callStore(locator, 'dueBehind', limit, names ?? config.consumers.map((consumer) => consumer.constructor.name), force);
 
     let started = 0;
 
@@ -474,7 +442,7 @@ export async function rebuild(options = {}) {
     const instance = config.consumers.find((consumer) => consumer.constructor === Consumer);
 
     if (!instance) {
-        throw usage('rebuild() needs "consumer" as a consumer class of configure().');
+        throw usage('rebuild() needs "consumer" as a consumer class of setupDurableEvents().');
     }
 
     if (Consumer.replay === false) {
@@ -582,7 +550,7 @@ export async function rebuild(options = {}) {
                 continue;
             }
 
-            const { events, failedRow, error: loadError } = await loadRows(rows, null, null);
+            const { events, failedRow, error: loadError } = await loadRows(rows, store);
             const ulids = [...new Set(rows.map((row) => row.aggregate_ulid))];
             const failure = events.length > 0 ? await callConsumer(instance, events, isForgotten) : null;
 
@@ -684,18 +652,17 @@ export async function replay(options = {}) {
         }
 
         const page = await callStore(locator, 'readAll', sequence, Math.min(REPLAY_PAGE, limit - count), ...(filter ? [filter] : []));
-        const paused = instances.find((consumer) => page.rebuilding?.includes(consumer.constructor.name));
+        const paused = instances.find((consumer) => page.rebuilding.includes(consumer.constructor.name));
 
         // A rebuild gives all events to this consumer in order. A replay at the same time can break the order.
         if (paused) {
             throw usage(`a rebuild of ${paused.constructor.name} runs in this instance, thus replay() does not run it.`);
         }
 
-        // An event store of version 0.3 ignores the filter. Thus each row is checked here again.
-        const rows = filter ? page.rows.filter((row) => matches(row, filter)) : page.rows;
+        const rows = page.rows;
 
         if (rows.length > 0) {
-            const events = await rebuildRows(rows, null, null);
+            const events = await rebuildRows(rows, locator.name);
             const failures = [];
             const stop = await runConsumers(instances, events, failures, isForgotten);
 
@@ -710,7 +677,7 @@ export async function replay(options = {}) {
             count += rows.length;
         }
 
-        sequence = Math.max(sequence, page.scannedTo ?? page.rows.at(-1)?.sequence ?? sequence);
+        sequence = Math.max(sequence, page.scannedTo);
 
         // The end is a read without rows, after the consumers handled the earlier rows. Thus an event that a
         // save() stores after this read gets its live delivery after replay() wrote the earlier events.
@@ -791,14 +758,6 @@ async function replayFilter({ types, aggregateUlid, until, createdFrom, createdB
     return filter;
 }
 
-function matches(row, filter) {
-    return (filter.types === undefined || filter.types.includes(row.type))
-        && (filter.aggregateUlid === undefined || row.aggregate_ulid === filter.aggregateUlid)
-        && (filter.until === undefined || row.sequence <= filter.until)
-        && (filter.createdFrom === undefined || row.created_at >= filter.createdFrom)
-        && (filter.createdBefore === undefined || row.created_at < filter.createdBefore);
-}
-
 /**
  * Stops the deliveries of a forgotten aggregate in this isolate, also of a batch in memory.
  */
@@ -810,16 +769,14 @@ export function markForgotten(locator, aggregateUlid) {
  * Waits until the deliveries and catch-ups of the aggregate in other requests end. Thus consumer.forget()
  * runs after the last event that they give. A delivery in this isolate stops at once, thus forget() does
  * not wait for it, also if a consumer of that delivery calls forget(). leases are the active lease tokens.
- * method: 'activeLeases', or 'activeLease' for an event store of version 0.3.
  */
-export async function waitForDelivery(locator, aggregateUlid, leases, method = 'activeLeases') {
+export async function waitForDelivery(locator, aggregateUlid, leases) {
     const key = keyOf(locator, aggregateUlid);
     const foreign = (tokens) => tokens.some((token) => !active.get(key)?.has(token));
 
     for (let waited = 0; foreign(leases) && waited < FORGET_WAIT_MS; waited += FORGET_POLL_MS) {
         await scheduler.wait(FORGET_POLL_MS);
-        const result = await callStore(locator, method, aggregateUlid);
-        leases = Array.isArray(result) ? result : [result].filter(Boolean);
+        leases = await callStore(locator, 'activeLeases', aggregateUlid);
     }
 }
 
@@ -905,7 +862,8 @@ async function callConsumer(consumer, list, isForgotten) {
 }
 
 // The rows of one aggregate: with its type and ULID. The rows of replay(): with the stored type and ULID of each row.
-async function rebuildRows(rows, aggregateType, aggregateUlid, aggregateTypes) {
+// store is the name of the event store instance. Without aggregateType and aggregateUlid, the values come from each row.
+async function rebuildRows(rows, store, aggregateType = null, aggregateUlid = null, aggregateTypes = undefined) {
     const events = [];
 
     for (const row of rows) {
@@ -916,7 +874,7 @@ async function rebuildRows(rows, aggregateType, aggregateUlid, aggregateTypes) {
             );
         }
 
-        events.push(rebuild(await eventClass(row.type), row, aggregateType ?? row.aggregate_type, aggregateUlid ?? row.aggregate_ulid));
+        events.push(rebuild(await eventClass(row.type), row, aggregateType ?? row.aggregate_type, aggregateUlid ?? row.aggregate_ulid, store));
     }
 
     return events;
@@ -947,7 +905,7 @@ function replayConsumers(consumers) {
 // Without consumers, a redelivery would mark the events as delivered, and no consumer would get them.
 function requireConsumers(method) {
     if (config.consumers.length === 0) {
-        throw usage(`${method}() needs consumers: without them, it would mark the events as delivered. Give the consumers to configure() first.`);
+        throw usage(`${method}() needs consumers: without them, it would mark the events as delivered. Give the consumers to setupDurableEvents() first.`);
     }
 }
 
@@ -959,7 +917,7 @@ function configuredNames(method, consumers) {
 
     return consumers.map((Consumer) => {
         if (!config.consumers.some((consumer) => consumer.constructor === Consumer)) {
-            throw usage(`${Consumer?.name ?? Consumer} is not a consumer of configure().`);
+            throw usage(`${Consumer?.name ?? Consumer} is not a consumer of setupDurableEvents().`);
         }
 
         return Consumer.name;
@@ -980,12 +938,12 @@ function consumerName(method, consumer) {
 }
 
 // Rebuilds the rows up to the first row that cannot load. Returns the events before that row, and its error.
-async function loadRows(rows, aggregateType, aggregateUlid, aggregateTypes) {
+async function loadRows(rows, store, aggregateType = null, aggregateUlid = null, aggregateTypes = undefined) {
     const events = [];
 
     for (const row of rows) {
         try {
-            events.push(...await rebuildRows([row], aggregateType, aggregateUlid, aggregateTypes));
+            events.push(...await rebuildRows([row], store, aggregateType, aggregateUlid, aggregateTypes));
         } catch (error) {
             if (error.code === 'AGGREGATE_TYPE_MISMATCH') {
                 throw error;
@@ -1036,7 +994,10 @@ function keyOf(locator, aggregateUlid) {
     return `${locator.binding}\u0000${locator.name}\u0000${aggregateUlid}`;
 }
 
-function checkOptions(method, options, names) {
+/**
+ * Throws an error for options that are not an object, and for an unknown option, for example a typo.
+ */
+export function checkOptions(method, options, names) {
     if (options === null || typeof options !== 'object') {
         throw usage(`${method}() needs an object with the options.`);
     }
@@ -1047,10 +1008,10 @@ function checkOptions(method, options, names) {
         throw usage(`${method}() has no option "${unknown}". The options are ${names.join(', ')}.`);
     }
 
-    // A wrong value must not select another instance without an error.
+    // A wrong value must not select another instance without an error. store is also the value of event.meta.store.
     for (const key of ['store', 'binding']) {
         if (options[key] !== undefined && (typeof options[key] !== 'string' || options[key] === '')) {
-            throw usage(`${method}() needs "${key}" as a name that is a string and not empty.`);
+            throw usage(`${method}() needs "${key}" as a string that is not empty.`);
         }
     }
 }
