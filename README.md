@@ -657,7 +657,7 @@ The event store keeps a delivery cursor and a lease for each aggregate. Only the
 
 Each report renews the lease for 60 seconds. If no report comes, the lease expires after 60 seconds. Then the next `save()` of the aggregate, or `redeliver()`, can take the lease and deliver the events. The lease belongs to the aggregate object. Thus a second `save()` of the same object, for example after a lost response, gets the lease again.
 
-A reactor can call `save()` for the aggregate of the event that it gets. The new events come after the current batch.
+A reactor can call `save()` for the aggregate of the event that it gets. The new events come after the current batch. A reactor that makes a new aggregate must use the ULID of the event (see [Retries and duplicates](#retries-and-duplicates)).
 
 ### After a consumer error
 
@@ -726,6 +726,148 @@ const delivered = await UserAggregateRoot.redeliver(userUlid);
 A Worker cannot list the instances of a binding. Thus a sweep is not possible for `'per-aggregate'` instances. For them, the next `save()` of the aggregate, or `redeliver(ulid)` of its class, delivers the events. For an instance with a name, give the name, for example `redeliver({ store: 'orders' })`.
 
 Without consumers, `save()` does not ask for a lease, and the event store records no delivery. A consumer that you add later does not get these events. Use `replay()` for them.
+
+## Retries and duplicates
+
+A delivery can give the same event to a reactor two times. A client can send the same request two times, for example after a timeout. Two people can change the same aggregate one after the other. The version check of `save()` does not stop these cases. The three rules in this section stop them.
+
+### A reactor that makes a new aggregate
+
+A reactor that calls `start()` makes a new ULID at each run. After a consumer error, the delivery gives the event again, and the reactor makes a second aggregate. Thus give the new aggregate the ULID of the event:
+
+```js
+// src/consumers/50-OpenInvoice.js
+import { ConcurrencyError, ConsumerError, EventConsumer } from 'durable-events';
+import OrderPlaced from '../events/OrderPlaced.js';
+import InvoiceAggregateRoot from '../aggregates/InvoiceAggregateRoot.js';
+
+export default class OpenInvoice extends EventConsumer {
+    async handle(event) {
+        if (!(event instanceof OrderPlaced)) {
+            return;
+        }
+
+        try {
+            // One event, one invoice: the second run uses the same ULID.
+            await InvoiceAggregateRoot.start(event.meta.eventUlid).open(event.meta.aggregateUlid, event.total).save();
+        } catch (error) {
+            // An earlier run stored the invoice already.
+            if (error instanceof ConcurrencyError) {
+                return;
+            }
+
+            // The invoice is stored, but a consumer of the invoice failed. redeliver() delivers its events later.
+            if (error instanceof ConsumerError) {
+                console.error(error.toJSON());
+                return;
+            }
+
+            throw error;
+        }
+    }
+}
+```
+
+- The second run gets a `ConcurrencyError`, because the ULID has events already. The reactor then does nothing.
+- Catch the `ConsumerError` of the new aggregate. Else the delivery of the order stops, and the consumers after the reactor wait.
+- Use the ULID of an event for one new aggregate only. If two reactors make an aggregate for the same event, use this rule in one of them only. Else the second reactor gets a `ConcurrencyError` at its first run, and its aggregate is never made.
+
+### A create request that comes again
+
+If the server makes the ULID with `start()`, a second request makes a second aggregate. Thus let the client make the ULID and send it. A second request with the same ULID then gets a `ConcurrencyError`:
+
+```js
+// src/create-user.js
+import { ConcurrencyError, isUlid } from 'durable-events';
+import UserAggregateRoot from './aggregates/UserAggregateRoot.js';
+
+export async function createUser(request) {
+    const { ulid, email } = await request.json();
+
+    if (!isUlid(ulid)) {
+        return new Response('The ULID is not valid.', { status: 400 });
+    }
+
+    try {
+        await UserAggregateRoot.start(ulid).create(email).save();
+    } catch (error) {
+        if (!(error instanceof ConcurrencyError)) {
+            throw error;
+        }
+
+        // The ULID has events already. Return success only for the same data: a client can also send the ULID of another aggregate.
+        const user = await UserAggregateRoot.load(ulid).catch((cause) => {
+            if (cause.code === 'AGGREGATE_TYPE_MISMATCH') {
+                return null;
+            }
+
+            throw cause;
+        });
+
+        if (user?.email !== email) {
+            return new Response('Conflict', { status: 409 });
+        }
+    }
+
+    return Response.json({ ulid }, { status: 201 });
+}
+```
+
+Handle a `ConsumerError` as in [Use](#use). With this rule, a client can also send the request again after a `ConsumerError`.
+
+### Lost updates
+
+Two people load the same order. The first person changes the address and saves. Then the second person changes the address and saves. The second change replaces the first change, but the second person did not see the first change. The version check of `save()` does not stop this, because each request loads the latest version.
+
+Thus send the version to the client, and let the client send it back with each change. Use the `ETag` and `If-Match` headers:
+
+```js
+// src/order-address.js
+import { ConcurrencyError } from 'durable-events';
+import OrderAggregateRoot from './aggregates/OrderAggregateRoot.js';
+
+export async function getOrder(orderUlid) {
+    const order = await OrderAggregateRoot.load(orderUlid);
+
+    if (order.version === 0) {
+        return new Response('Not found', { status: 404 });
+    }
+
+    return Response.json({ address: order.address }, { headers: { ETag: `"${order.version}"` } });
+}
+
+export async function changeAddress(request, orderUlid) {
+    const expected = request.headers.get('If-Match');
+
+    if (expected === null) {
+        return new Response('The If-Match header is necessary.', { status: 428 });
+    }
+
+    const order = await OrderAggregateRoot.load(orderUlid);
+
+    if (order.version === 0) {
+        return new Response('Not found', { status: 404 });
+    }
+
+    // Another request changed the order after the client loaded it.
+    if (expected !== `"${order.version}"`) {
+        return new Response('The order changed. Load it again.', { status: 412 });
+    }
+
+    try {
+        await order.changeAddress((await request.json()).address).save();
+    } catch (error) {
+        // Another request changed the order between load() and save().
+        if (error instanceof ConcurrencyError) {
+            return new Response('The order changed. Load it again.', { status: 412 });
+        }
+
+        throw error;
+    }
+
+    return new Response(null, { status: 204, headers: { ETag: `"${order.version}"` } });
+}
+```
 
 ## Replay
 
