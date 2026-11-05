@@ -24,6 +24,7 @@ This file lists the changes of each version. The format follows [Keep a Changelo
 - `listBehind(options)`: the consumers that are behind and the stopped deliveries, with the failed event and the last error, without payloads.
 - `skip(options)`: skips exactly one failed event, for one consumer or for all consumers of a stopped delivery.
 - `stats()` returns `behind` and `oldestBehindSince`.
+- `stats()` returns `stoppedDeliveries`: the deliveries that wait without an active lease. A healthy instance shows 0, also when it is busy. `pendingDeliveries` also counts the deliveries that run now.
 - `rebuild(options)`: makes the read model of one consumer again, from all events of one instance. `start: true` pauses the live deliveries of the consumer. After 65 seconds, the next call calls the new optional consumer method `reset({ store })` (with `reset: true`). Then it gives all events in the order of storage. When no event is left, the pause ends in the same transaction as the last read. The new table `rebuilds` keeps the state. `stats()` returns `rebuilding`, and `readAll()` returns `rebuilding`.
 - `rebuild()` calls `forget()` of the consumer again for each aggregate that `forget()` erased during a page. The event store keeps this list in the table `rebuilds` until these calls succeed.
 - `replay()` throws an error for a consumer that a rebuild pauses.
@@ -49,6 +50,8 @@ This file lists the changes of each version. The format follows [Keep a Changelo
 - **Breaking**: `stats().pendingDeliveries` does not show a failure of only some consumers. Such a failure shows in `stats().behind` and `stats().oldestBehindSince`.
 - **Breaking**: If `handleAll()` throws an error, the library gives the same events again, one event for each call, to find the failed event. `ConsumerError.event` is the failed event, and `ConsumerError.events` has only this event. Before, `event` was the first event of the batch, and `events` had all events of the batch. If each call with one event succeeds, there is no error, and `save()` does not throw. The search makes up to one more call for each event of the batch. If `forget()` erases an aggregate of the batch during the call, the error stays as in version 0.3.
 - **Breaking**: The RPC method `forget()` of the event store returns `activeLeases`, and the RPC method `activeLease()` is removed.
+- The message of a `ConsumerError` ends with the cause, for example `Cause: TypeError: D1_ERROR: no such table: users`. In `toJSON()`, the cause has its `stack`.
+- **Breaking**: The event summaries of a `ConsumerError` (`event`, `failures`, and `undelivered` in `toJSON()`) and the type `EventSummary` have `aggregateType` and `store`. A test that compares a summary with `toEqual()` must include them.
 - `redeliver()` of an aggregate class also catches up each consumer that is behind for this aggregate. For a ULID of another class, it changes nothing in the event store before it throws `AGGREGATE_TYPE_MISMATCH`.
 
 ### Removed
@@ -59,6 +62,8 @@ This file lists the changes of each version. The format follows [Keep a Changelo
 
 ### Fixed
 
+- A symbol or an object without a prototype as an argument gives an error with the code `USAGE` or `INVALID_ULID`. Before, some functions threw a `TypeError` while they made the error message.
+- The errors of `fromHistory()` and `testEvent()` name these functions, not `recordThat()`.
 - `recordThat()`, `fromHistory()`, and `testEvent()` throw an error for an object with another object as its prototype, for example `Object.create(event)`. Before, the aggregate got the values of the prototype, but the event store kept only the own properties. Thus `load()` gave another state.
 - The functions with the options `store` and `binding` throw an error for a value that is not a string, or that is empty. Before, the call used another instance, and the consumers got this value in `event.meta.store`.
 - `replay()` stopped after the last page without one more read. A `save()` could store a live event while the consumers handled the last page. Then this event could reach a consumer before an earlier replayed event of the same aggregate. Now `replay()` ends only after a read that finds no more events. This costs one more call to the event store for each complete replay.
