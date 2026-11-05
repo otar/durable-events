@@ -185,16 +185,27 @@ The payload of an event is the set of its own enumerable properties. Use only JS
 - The library does not run the constructor for the copy or for a stored event.
 - You can record an event object only one time. Make a new event object for each `recordThat()`.
 
-The library adds a read-only `event.meta` to the copy: `eventUlid`, `type`, `aggregateType`, `aggregateUlid`, `version`, and `createdAt`.
+The library adds a read-only `event.meta` to the copy:
+
+| Property | Description |
+|---|---|
+| `eventUlid` | The ULID of the event. |
+| `type` | The class name of the event. |
+| `aggregateType` | The class name of the aggregate. |
+| `aggregateUlid` | The ULID of the aggregate. |
+| `store` | The name of the event store instance (see [Event store instances](#event-store-instances)). |
+| `version` | The version of the aggregate after this event. The first event has version 1. |
+| `createdAt` | The time of `recordThat()`, as an ISO 8601 string. |
+| `custom` | The metadata of `withMetadata()` (see [Metadata](#metadata)). An empty object if the event has no metadata. |
 
 ## Secrets and personal data
 
-Events are permanent. The event store keeps each event, and only `forget()` can erase a payload.
+Events are permanent. The event store keeps each event, and only `forget()` can erase a payload and its metadata.
 
 - Never put secrets in an event, for example passwords, password hashes, or tokens. Keep them in a table that you can change, for example in D1.
 - Put as little personal data in events as possible.
 
-`forget(ulid)` erases the payloads of all events of an aggregate. Then it calls `forget()` of each consumer, so that each consumer can erase its own data:
+`forget(ulid)` erases the payloads and the metadata of all events of an aggregate. Then it calls `forget()` of each consumer, so that each consumer can erase its own data:
 
 ```js
 const erased = await UserAggregateRoot.forget(userUlid);
@@ -204,7 +215,7 @@ const erased = await UserAggregateRoot.forget(userUlid);
 
 - `load()` and `save()` of this ULID throw an error with the code `AGGREGATE_FORGOTTEN`.
 - `replay()` does not give the events of the aggregate, and the delivery of its events stops.
-- The event store keeps the metadata of each event: the ULIDs, the types, the version, and the time.
+- The event store keeps the other values of `event.meta`: the ULIDs, the types, the version, and the time.
 
 If `forget()` of a consumer throws an error, the other consumers still run. Then `forget()` throws a `ConsumerError`, and the payloads are erased already. Repair the consumer. Then call `forget()` again.
 
@@ -318,12 +329,14 @@ Members of an aggregate:
 | Member | Description |
 |---|---|
 | `static load(ulid)` | Async. Loads all events and calls `applyEvents()` for each event. For an unknown ULID, it returns an empty aggregate. If the instance has events of another aggregate class with this ULID, it throws an error. |
+| `static history(ulid, options?)` | Async. Returns the stored events of the aggregate as a frozen array (see [History](#history)). |
 | `static start(ulid?)` | Returns a new, empty aggregate, without a call to the event store. Without a ULID, it makes a new ULID. If the ULID has events already, `save()` throws a `ConcurrencyError`. Use it for a new aggregate: it saves one call to the event store. |
-| `static fromHistory(ulid, events)` | For tests. Returns an aggregate with the given event objects applied, without the event store. The aggregate cannot save (see [Testing your aggregates](#testing-your-aggregates)). |
+| `static fromHistory(ulid, events)` | Returns an aggregate with the given events applied, without the event store: in a test, or for the state at an earlier version. The aggregate cannot save (see [Testing your aggregates](#testing-your-aggregates) and [History](#history)). |
 | `static forget(ulid)` | Async. Erases the payloads of the aggregate, and calls `forget()` of each consumer (see [Secrets and personal data](#secrets-and-personal-data)). Returns the number of erased events. |
 | `static redeliver(ulid)` | Async. Delivers the events of the aggregate that not all consumers got (see [Delivery](#delivery)). Returns the number of delivered events. |
-| `static store(name)` | Returns an object with `load(ulid)`, `start(ulid?)`, `forget(ulid)`, and `redeliver(ulid)` for the event store instance with this name (see [Event store instances](#event-store-instances)). |
+| `static store(name)` | Returns an object with `load(ulid)`, `history(ulid, options?)`, `start(ulid?)`, `forget(ulid)`, and `redeliver(ulid)` for the event store instance with this name (see [Event store instances](#event-store-instances)). |
 | `recordThat(event)` | Applies a frozen copy of the event, and adds the copy to the new events. Returns the aggregate. Call it in a command, not in `applyEvents()`. |
+| `withMetadata(metadata)` | Adds metadata to each later event of this object (see [Metadata](#metadata)). Returns the aggregate. |
 | `save()` | Async. Stores the new events, then delivers them to the consumers. Returns the aggregate. |
 | `ulid` | The ULID of the aggregate. |
 | `version` | The version of the last applied event, saved or not. `0` means that the aggregate has no events, for example to return 404. |
@@ -334,7 +347,7 @@ Members of an aggregate:
 | `static binding` | The name of the Durable Object binding, if this class uses another binding. The binding needs its own class, for example `export class OrderEventStore extends EventStore {}`, with its own migration. |
 | `static formerNames` | Earlier names of the class (see [Change an event](#change-an-event)). |
 
-The library uses the names `ulid`, `version`, `unsavedEvents`, `recordThat`, and `save`. A field of an aggregate must not have one of these names. Else `load()` and `start()` throw an error.
+The library uses the names `ulid`, `version`, `unsavedEvents`, `recordThat`, `save`, and `withMetadata`. A field of an aggregate must not have one of these names. Else `load()` and `start()` throw an error.
 
 Rules for an aggregate:
 
@@ -342,6 +355,101 @@ Rules for an aggregate:
 - Only `applyEvents()` changes the state. `recordThat()` calls `applyEvents()` at once. Thus the next command in a chain sees the new state.
 - If `applyEvents()` throws an error in `recordThat()`, the state of the object is not correct. Then `recordThat()` and `save()` of this object throw an error. Load the aggregate again.
 - Wait for `save()` before you call `save()` again on the same object.
+
+## Metadata
+
+Metadata is data about a command, not about the domain. Examples are the user that started the command and the ID of the request. `withMetadata()` adds metadata to each later event of the aggregate object:
+
+```js
+const order = await OrderAggregateRoot.load(orderUlid);
+
+await order
+    .withMetadata({ actorUlid: session.userUlid, requestId: request.headers.get('cf-ray') })
+    .place(items)
+    .save();
+```
+
+`applyEvents()`, the consumers, `load()`, `history()`, and `replay()` get the metadata in `event.meta.custom`:
+
+```js
+// In a consumer
+async handle(event) {
+    const { actorUlid = null } = event.meta.custom;
+    // ...
+}
+```
+
+Rules for metadata:
+
+- The metadata is a plain object with JSON values, the same as a payload.
+- `withMetadata()` copies the object. A second call adds its keys. A key replaces the same key of an earlier call.
+- The metadata stays on the aggregate object for all later commands, also after `save()`.
+- Call `withMetadata()` before a command or in a command. In `applyEvents()`, it throws an error, the same as `recordThat()`.
+- Put domain data in the payload, for example the user that approves an order. Use metadata for audits and for tracing.
+- The payload and the metadata of one event must be 1,900,000 bytes or less together.
+- `forget()` erases the metadata with the payload (see [Secrets and personal data](#secrets-and-personal-data)).
+- `ConsumerError.toJSON()` does not include the metadata. The upcasters do not change it.
+- An event without metadata has an empty object in `event.meta.custom`. This includes the events from before the metadata column.
+
+A reactor can give the metadata of its event to the new events, with the ULID of its event as the cause:
+
+```js
+// src/consumers/50-ReserveStock.js
+import { EventConsumer } from 'durable-events';
+import OrderPlaced from '../events/OrderPlaced.js';
+import StockAggregateRoot from '../aggregates/StockAggregateRoot.js';
+
+export default class ReserveStock extends EventConsumer {
+    async handle(event) {
+        if (event instanceof OrderPlaced) {
+            // The instance of the order, for example the instance of a tenant (see Event store instances).
+            const stock = await StockAggregateRoot.store(event.meta.store).load(event.productUlid);
+
+            // reserve() records nothing for an order that has a reservation already.
+            // Thus a second delivery of the event changes nothing.
+            await stock
+                .withMetadata({ ...event.meta.custom, causationUlid: event.meta.eventUlid })
+                .reserve(event.meta.aggregateUlid, event.quantity)
+                .save();
+        }
+    }
+}
+```
+
+## History
+
+`history(ulid)` returns the stored events of one aggregate, for example for an audit page:
+
+```js
+const events = await OrderAggregateRoot.history(orderUlid);
+
+const changes = events.map((event) => ({
+    version: event.meta.version,
+    type: event.meta.type,
+    at: event.meta.createdAt,
+    by: event.meta.custom.actorUlid ?? null,
+}));
+```
+
+The options of `history()`:
+
+| Option | Default | Description |
+|---|---|---|
+| `after` | `0` | `history()` gives only the events after this version. |
+| `until` | The last version | `history()` gives only the events up to this version. |
+
+- The result is a frozen array, in version order. The events are the same as the events that `load()` gives to `applyEvents()`: frozen, with `meta`, and after the upcasters.
+- For an unknown ULID, `history()` returns an empty array.
+- For a forgotten aggregate, `history()` throws an error with the code `AGGREGATE_FORGOTTEN`. For the ULID of an aggregate of another class, it throws an error with the code `AGGREGATE_TYPE_MISMATCH`.
+- `history()` keeps all the events in memory, the same as `load()`. For a large aggregate, give `after` and `until`.
+
+For the state at an earlier version, give the events to `fromHistory()`:
+
+```js
+const before = OrderAggregateRoot.fromHistory(orderUlid, await OrderAggregateRoot.history(orderUlid, { until: 6 }));
+```
+
+This aggregate cannot save. Give all events from version 1, because `fromHistory()` gives the events the versions 1, 2, and more.
 
 ## Consumers
 
@@ -700,7 +808,9 @@ const order = await OrderAggregateRoot.store(`tenant-${tenantId}`).load(orderUli
 await order.place(items).save();
 ```
 
-`store(name)` returns an object with `load()`, `start()`, `forget()`, and `redeliver()`. A name from `store()` replaces `storeName` and `defaultStore`. `save()` uses the same instance as `load()` or `start()`. Give the same name for an aggregate each time. With a different name, the aggregate looks empty.
+`store(name)` returns an object with `load()`, `history()`, `start()`, `forget()`, and `redeliver()`. A name from `store()` replaces `storeName` and `defaultStore`. `save()` uses the same instance as `load()` or `start()`. Give the same name for an aggregate each time. With a different name, the aggregate looks empty.
+
+`event.meta.store` has the name of the instance of each event. A consumer can use it to find the same instance, for example the instance of a tenant: `InvoiceAggregateRoot.store(event.meta.store)`. For a `'per-aggregate'` class, `event.meta.store` is the ULID of the aggregate. Do not give this value to `store()` of another class. Else the aggregate of that class goes into the instance of the first aggregate.
 
 All instances of a binding share one set of names: the names of `store()` and `storeName`, `'global'`, and the ULIDs of the `'per-aggregate'` instances. For example, `store('global')` gives the `'global'` instance. Thus start each name with a prefix, for example `tenant-`.
 
@@ -733,7 +843,7 @@ Each error that the library makes is a `DurableEventsError` with a `code`. Use t
 | `INVALID_ULID` | The ULID is not valid. | For a ULID from a request, use `isUlid()` before `load()`. Return 404 for a ULID that is not valid. |
 | `AGGREGATE_TYPE_MISMATCH` | The ULID belongs to an aggregate of another class. | Return 404. Make sure that the code uses the correct class. |
 | `AGGREGATE_FORGOTTEN` | `forget()` erased the aggregate. | Return 404 or 410. |
-| `PAYLOAD_TOO_LARGE` | The payload of an event has more than 1,900,000 bytes. `recordThat()` throws, and the aggregate does not change. | Make the payload smaller. For example, keep a large file in R2. Put only its key in the event. |
+| `PAYLOAD_TOO_LARGE` | The payload and the metadata of an event have more than 1,900,000 bytes together. `recordThat()` throws, and the aggregate does not change. | Make the payload smaller. For example, keep a large file in R2. Put only its key in the event. |
 | `UNKNOWN_EVENT` | This code cannot read a stored event. There is no class for its name, or its schema version is higher than the version of the class. Usually the event comes from newer code. | Deploy the newer code. Do not remove event classes or upcasters. |
 | `USAGE` | An error in the code, in the configuration, or in the stored data. | Correct the cause. A retry does not repair it. |
 
@@ -766,8 +876,8 @@ The Worker can stop at start-up with the error "the build tool changed the class
 
 ## Limits
 
-- The payload of one event must be 1,900,000 bytes or less, as UTF-8 JSON.
-- The new events of one `save()` must be less than 32 MiB together. This is a limit of Cloudflare RPC.
+- The payload and the metadata of one event must be 1,900,000 bytes or less together, as UTF-8 JSON.
+- The new events of one `save()`, with their metadata, must be less than 32 MiB together. This is a limit of Cloudflare RPC.
 - `load()` reads the events in pages. Thus the limits for one aggregate are the storage of its instance (10 GB, shared with the other aggregates of a `'global'` instance), and the time and memory of the Worker to apply all events. There are no snapshots. Thus keep each aggregate small.
 
 On the Workers Free plan, Durable Objects can write 100,000 rows each day, and keep 5 GB in total (1 GB for each instance). After the daily limit, writes fail until 00:00 UTC.
@@ -843,6 +953,33 @@ it('records no event for a user that is active already', () => {
 
 `fromHistory()` needs `setupDurableEvents()`. Thus the test imports `src/event-sourcing.js`. An aggregate from `fromHistory()` cannot save.
 
+A given event can also be an event from the library: from `testEvent()`, from `history()`, or from `unsavedEvents`. `fromHistory()` keeps its `eventUlid`, `store`, `createdAt`, and `custom`. It sets the aggregate and the version itself.
+
+### Rules with time
+
+A new event gets its `createdAt` from the clock of the runtime. In a test, `vi.useFakeTimers()` and `vi.setSystemTime()` set this clock. For a given event, give the time to `testEvent()` (see [Testing your consumers](#testing-your-consumers)):
+
+```js
+import { afterEach, expect, it, vi } from 'vitest';
+import { testEvent, ulid } from 'durable-events';
+import '../src/event-sourcing.js';
+import TrialAggregateRoot from '../src/aggregates/TrialAggregateRoot.js';
+import TrialStarted from '../src/events/TrialStarted.js';
+
+afterEach(() => {
+    vi.useRealTimers();
+});
+
+it('ends a trial only after 14 days', () => {
+    const history = [testEvent(new TrialStarted(), { createdAt: '2026-01-01T00:00:00.000Z' })];
+
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-01-10T00:00:00.000Z'));
+
+    expect(() => TrialAggregateRoot.fromHistory(ulid(), history).end()).toThrow('The trial runs for 14 days.');
+});
+```
+
 The library imports `cloudflare:workers`. Thus the tests run in the Workers runtime, with `@cloudflare/vitest-plugin`. The tests of this library use the same setup (`vitest.config.js` and `test/wrangler.jsonc`):
 
 ```bash
@@ -858,6 +995,51 @@ export default defineConfig({
     plugins: [cloudflareTest({ wrangler: { configPath: './wrangler.jsonc' } })],
 });
 ```
+
+## Testing your consumers
+
+`testEvent(event, meta)` returns an event as a consumer gets it: a frozen copy, with `meta`. A test gives these events to `handle()` or `handleAll()`. Thus a test can give the events in any order, and the same event two times:
+
+```js
+// test/UserProjection.test.js
+import { env } from 'cloudflare:workers';
+import { beforeAll, expect, it } from 'vitest';
+import { testEvent, ulid } from 'durable-events';
+import '../src/event-sourcing.js';
+import UserProjection from '../src/consumers/10-UserProjection.js';
+import UserCreated from '../src/events/UserCreated.js';
+import UserMarkedActive from '../src/events/UserMarkedActive.js';
+
+beforeAll(async () => {
+    await env.DB.prepare('CREATE TABLE IF NOT EXISTS users (ulid TEXT PRIMARY KEY, email TEXT NOT NULL, active INTEGER NOT NULL, version INTEGER NOT NULL)').run();
+});
+
+it('keeps the newer row if an older event comes again', async () => {
+    const projection = new UserProjection();
+    const aggregateUlid = ulid();
+
+    await projection.handle(testEvent(new UserCreated('otar@example.com'), { aggregateUlid, version: 1 }));
+    await projection.handle(testEvent(new UserMarkedActive(), { aggregateUlid, version: 2 }));
+    await projection.handle(testEvent(new UserCreated('otar@example.com'), { aggregateUlid, version: 1 }));
+
+    const row = await env.DB.prepare('SELECT active, version FROM users WHERE ulid = ?').bind(aggregateUlid).first();
+    expect(row).toEqual({ active: 1, version: 2 });
+});
+```
+
+The meta values of `testEvent()`:
+
+| Value | Default |
+|---|---|
+| `eventUlid` | A new ULID |
+| `aggregateType` | `'TestAggregateRoot'` |
+| `aggregateUlid` | A new ULID |
+| `store` | `'global'` |
+| `version` | `1` |
+| `createdAt` | The current time |
+| `custom` | `{}` |
+
+The `type` comes from the class of the event. A given `createdAt` must have the form of `toISOString()`, for example `'2026-01-01T00:00:00.000Z'`. This is the form that `recordThat()` stores. `testEvent()` needs `setupDurableEvents()`, the same as `fromHistory()`. Use `testEvent()` only in tests. In production code, `recordThat()` makes the events.
 
 ## Tests
 

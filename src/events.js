@@ -8,15 +8,22 @@ export const MAX_PAYLOAD_BYTES = 1_900_000;
 // Names that the library uses on an event. A payload must not have them.
 const RESERVED_KEYS = ['meta', 'constructor'];
 
+// meta.custom of an event without metadata.
+export const NO_METADATA = Object.freeze({});
+
 const encoder = new TextEncoder();
+
+// The events that makeEvent() made: the events that the aggregates and the consumers get.
+const madeEvents = new WeakSet();
 
 /**
  * Returns the payload of an event: a copy of its own enumerable properties, and the copy as JSON.
  * The copy is equal to JSON.parse() of the JSON. Thus the aggregate and the consumers get
- * the same values that load() gets later.
+ * the same values that load() gets later. With recorded, the event can have the meta of the library.
  */
-export function payloadOf(event, name) {
-    const reserved = RESERVED_KEYS.find((key) => Object.hasOwn(event, key));
+export function payloadOf(event, name, recorded = false) {
+    const ownMeta = (key) => recorded && key === 'meta';
+    const reserved = RESERVED_KEYS.find((key) => Object.hasOwn(event, key) && !ownMeta(key));
 
     if (reserved === 'meta') {
         throw usage(`${name} has a "meta" property. The name "meta" is reserved, and you can record an event only one time.`);
@@ -30,7 +37,7 @@ export function payloadOf(event, name) {
         throw usage(`${name} has a property with a symbol key. The event store keeps only properties with string keys.`);
     }
 
-    const hidden = Object.getOwnPropertyNames(event).find((key) => !Object.prototype.propertyIsEnumerable.call(event, key));
+    const hidden = Object.getOwnPropertyNames(event).find((key) => !ownMeta(key) && !Object.prototype.propertyIsEnumerable.call(event, key));
 
     if (hidden !== undefined) {
         throw usage(`${name}.${hidden} is not enumerable. The event store keeps only enumerable properties.`);
@@ -42,15 +49,41 @@ export function payloadOf(event, name) {
 }
 
 /**
- * Throws an error if the JSON of a payload is too large for one row of the event store.
+ * Adds the keys of a metadata object to the current metadata. Returns the frozen result for meta.custom,
+ * and its JSON for the event store. The JSON is null if there are no keys.
  */
-export function checkPayloadSize(name, json) {
-    const bytes = encoder.encode(json).length;
+export function addMetadata(current, metadata, path) {
+    const prototype = metadata !== null && typeof metadata === 'object' ? Object.getPrototypeOf(metadata) : undefined;
+
+    if (prototype !== Object.prototype && prototype !== null) {
+        throw usage(`${path} must be a plain object with JSON values.`);
+    }
+
+    if (Object.getOwnPropertySymbols(metadata).length > 0) {
+        throw usage(`${path} has a property with a symbol key. The event store keeps only properties with string keys.`);
+    }
+
+    const hidden = Object.getOwnPropertyNames(metadata).find((key) => !Object.prototype.propertyIsEnumerable.call(metadata, key));
+
+    if (hidden !== undefined) {
+        throw usage(`${path}.${hidden} is not enumerable. The event store keeps only enumerable properties.`);
+    }
+
+    const custom = deepFreeze({ ...current, ...withDepthCheck(path, () => copyObject(metadata, path)) });
+
+    return { custom, json: Object.keys(custom).length > 0 ? JSON.stringify(custom) : null };
+}
+
+/**
+ * Throws an error if the JSON of a payload and its metadata is too large for one row of the event store.
+ */
+export function checkPayloadSize(name, json, metadataJson = null) {
+    const bytes = encoder.encode(json).length + (metadataJson === null ? 0 : encoder.encode(metadataJson).length);
 
     if (bytes > MAX_PAYLOAD_BYTES) {
         throw new DurableEventsError(
             'PAYLOAD_TOO_LARGE',
-            `durable-events: the payload of ${name} has ${bytes} bytes. The maximum is ${MAX_PAYLOAD_BYTES}.`,
+            `durable-events: the payload ${metadataJson === null ? `of ${name} has` : `and the metadata of ${name} have`} ${bytes} bytes. The maximum is ${MAX_PAYLOAD_BYTES}.`,
         );
     }
 }
@@ -67,10 +100,18 @@ export function makeEvent(prototype, payload, meta) {
         Object.defineProperty(event, key, { value: payload[key], writable: true, enumerable: true, configurable: true });
     }
 
-    // Not enumerable, thus not a part of the payload.
-    Object.defineProperty(event, 'meta', { value: Object.freeze(meta) });
+    // Not enumerable, thus not a part of the payload. deepFreeze() also freezes meta.custom.
+    Object.defineProperty(event, 'meta', { value: deepFreeze(meta) });
+    madeEvents.add(event);
 
     return deepFreeze(event);
+}
+
+/**
+ * Returns true for an event that the library made, for example an item of unsavedEvents.
+ */
+export function isMadeEvent(event) {
+    return madeEvents.has(event);
 }
 
 /**
@@ -90,8 +131,9 @@ export function schemaVersion(eventClass) {
 /**
  * Makes an event object again from a stored row, without its constructor.
  * The type is the current class name, also for a row with a former name.
+ * store is the name of the event store instance of the row.
  */
-export function rebuild(eventClass, row, aggregateType, aggregateUlid) {
+export function rebuild(eventClass, row, aggregateType, aggregateUlid, store) {
     const payload = upcast(eventClass, row, JSON.parse(row.payload));
     const reserved = RESERVED_KEYS.find((key) => Object.hasOwn(payload, key));
 
@@ -104,9 +146,26 @@ export function rebuild(eventClass, row, aggregateType, aggregateUlid) {
         type: eventClass.name,
         aggregateType,
         aggregateUlid,
+        store,
         version: row.version,
         createdAt: row.created_at,
+        custom: storedMetadata(row),
     });
+}
+
+// A row without metadata has null: an event without metadata, or an event that is older than the metadata column.
+function storedMetadata(row) {
+    if (row.metadata === null || row.metadata === undefined) {
+        return NO_METADATA;
+    }
+
+    const custom = JSON.parse(row.metadata);
+
+    if (custom === null || typeof custom !== 'object' || Array.isArray(custom)) {
+        throw usage(`the metadata of event ${row.event_ulid} is not a JSON object.`);
+    }
+
+    return custom;
 }
 
 /**

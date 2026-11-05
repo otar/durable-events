@@ -4,17 +4,34 @@ This file lists the changes of each version. The format follows [Keep a Changelo
 
 ## [Unreleased]
 
+### Added
+
+- `withMetadata(metadata)` on an aggregate, and `event.meta.custom`. Metadata is data about a command, for example the actor or the request ID. `withMetadata()` adds it to each later event of the aggregate object. The event store keeps it apart from the payload, in the new column `metadata` of the `events` table.
+- `AggregateRoot.history(ulid, { after, until })`, and `history()` of `store(name)`. They return the stored events of one aggregate as a frozen array, after the upcasters.
+- `event.meta.store`: the name of the event store instance of the event.
+- `testEvent(event, meta)`: for tests, an event with `meta`, the same as a consumer gets it.
+- `fromHistory()` accepts events from the library: from `testEvent()`, `history()`, or `unsavedEvents`. Such an event keeps its `eventUlid`, `store`, `createdAt`, and `custom`. Thus `fromHistory()` with the events of `history()` gives the state at an earlier version.
+
 ### Changed
 
 - **Breaking**: `configure()` has the new name `setupDurableEvents()`. The type `ConfigureOptions` has the new name `SetupDurableEventsOptions`. The library does not export the old names.
 - The error messages use the name `setupDurableEvents()`.
+- **Breaking**: `event.meta` has the new properties `store` and `custom`. A test that compares all of `event.meta` with `toEqual()` must include them.
+- **Breaking**: `load()` and `start()` throw an error for a field of an aggregate with the name `withMetadata`.
+- `forget()` also erases the metadata of the events.
+- The limit of 1,900,000 bytes is for the payload and the metadata of one event together.
+- The RPC method `append()` of the event store accepts `metadata` for each event. The rows of `load()`, `ack()`, `claim()`, and `readAll()` have the column `metadata`.
 
 ### Upgrade from 0.3 to 0.4
 
 1. In your imports and calls, replace `configure` with `setupDurableEvents`.
 2. In TypeScript, replace `ConfigureOptions` with `SetupDurableEventsOptions`.
+3. Rename each field of your aggregates with the name `withMetadata`.
+4. Deploy the new version to 100% at once, not as a gradual deployment. During a gradual deployment, a Worker of the new version can call an event store that still runs the old code. That event store ignores the metadata, and the metadata of these events is lost without an error.
 
-The options and the behavior of the function do not change.
+The options and the behavior of `setupDurableEvents()` do not change.
+
+The event store adds the column `metadata` itself, at its first call. Thus no new migration is necessary. The older events have an empty object in `event.meta.custom`.
 
 ## [0.3.0] - 2026-11-03
 

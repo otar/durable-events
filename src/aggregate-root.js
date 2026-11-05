@@ -1,13 +1,13 @@
 import { waitUntil } from 'cloudflare:workers';
 import { checkFormerNames, config, defaultStoreName, eventClass, eventName } from './config.js';
-import { deliver, deliverWithoutLease, markForgotten, redeliverAggregate, waitForDelivery } from './delivery.js';
+import { checkOptions, deliver, deliverWithoutLease, markForgotten, redeliverAggregate, waitForDelivery } from './delivery.js';
 import { ConcurrencyError, ConsumerError, DurableEventsError } from './errors.js';
-import { checkPayloadSize, makeEvent, payloadOf, rebuild, schemaVersion } from './events.js';
+import { NO_METADATA, addMetadata, checkPayloadSize, isMadeEvent, makeEvent, payloadOf, rebuild, schemaVersion } from './events.js';
 import { callStore } from './store.js';
 import { isUlid, ulid } from './ulid.js';
 
 // Members of the library. A field of an aggregate with one of these names hides the member.
-const RESERVED = ['ulid', 'version', 'unsavedEvents', 'recordThat', 'save'];
+const RESERVED = ['ulid', 'version', 'unsavedEvents', 'recordThat', 'save', 'withMetadata'];
 
 // The event objects that recordThat() got. You can record each event object only one time.
 const recorded = new WeakSet();
@@ -41,6 +41,8 @@ export class AggregateRoot {
     #applying = false;
     #broken = null;
     #fromHistory = false;
+    #metadata = NO_METADATA;
+    #metadataJson = null;
 
     /**
      * Loads all events of an aggregate from its default event store, and calls applyEvents() for each event.
@@ -48,6 +50,14 @@ export class AggregateRoot {
      */
     static load(aggregateUlid) {
         return AggregateRoot.#load(this, aggregateUlid, null);
+    }
+
+    /**
+     * Returns the stored events of an aggregate as a frozen array, in version order, after the upcasters.
+     * options.after and options.until select the versions. For an unknown ULID, it returns an empty array.
+     */
+    static history(aggregateUlid, options) {
+        return AggregateRoot.#history(this, aggregateUlid, null, options);
     }
 
     /**
@@ -59,8 +69,9 @@ export class AggregateRoot {
     }
 
     /**
-     * For tests: returns an aggregate with the given events applied, without the event store.
-     * The aggregate cannot save. Use unsavedEvents to see what a command records.
+     * Returns an aggregate with the given events applied, without the event store, for example in a test.
+     * The events get the versions 1, 2, and more. An event from the library, for example from history(),
+     * keeps its eventUlid, store, createdAt, and custom metadata. The aggregate cannot save.
      */
     static fromHistory(aggregateUlid, events) {
         const aggregate = AggregateRoot.#make(this, aggregateUlid, null);
@@ -110,6 +121,7 @@ export class AggregateRoot {
 
         return Object.freeze({
             load: (aggregateUlid) => AggregateRoot.#load(this, aggregateUlid, name),
+            history: (aggregateUlid, options) => AggregateRoot.#history(this, aggregateUlid, name, options),
             start: (aggregateUlid = ulid()) => AggregateRoot.#make(this, aggregateUlid, name),
             forget: (aggregateUlid) => AggregateRoot.#forget(this, aggregateUlid, name),
             redeliver: (aggregateUlid) => AggregateRoot.#redeliver(this, aggregateUlid, name),
@@ -143,13 +155,43 @@ export class AggregateRoot {
 
     static async #load(AggregateClass, aggregateUlid, name) {
         const aggregate = AggregateRoot.#make(AggregateClass, aggregateUlid, name);
+
+        await AggregateRoot.#read(aggregate, 0, Number.MAX_SAFE_INTEGER, (event) => aggregate.#applyStored(event));
+        aggregate.#storedVersion = aggregate.#version;
+
+        return aggregate;
+    }
+
+    static async #history(AggregateClass, aggregateUlid, name, options = {}) {
+        checkOptions('history', options, ['after', 'until']);
+        const { after = 0, until = Number.MAX_SAFE_INTEGER } = options;
+
+        for (const [option, value] of [['after', after], ['until', until]]) {
+            if (!Number.isSafeInteger(value) || value < 0) {
+                throw usage(`history() needs "${option}" as an integer of 0 or more, not ${value}.`);
+            }
+        }
+
+        const aggregate = AggregateRoot.#make(AggregateClass, aggregateUlid, name);
+        const events = [];
+
+        await AggregateRoot.#read(aggregate, after, until, (event) => events.push(event));
+
+        return Object.freeze(events);
+    }
+
+    // Reads the stored events of an aggregate after a version, up to a last version, and gives each event to onEvent().
+    static async #read(aggregate, after, until, onEvent) {
+        const AggregateClass = aggregate.constructor;
+        const aggregateUlid = aggregate.#ulid;
         const formerNames = checkFormerNames(AggregateClass);
         const locator = aggregate.#locator();
+        let version = after;
         let page;
 
         // The event store sends the events in pages, because one RPC result can have a maximum of 32 MiB.
         do {
-            page = await callStore(locator, 'load', aggregateUlid, aggregate.#version);
+            page = await callStore(locator, 'load', aggregateUlid, version, until);
 
             if (page.forgotten) {
                 throw forgotten(AggregateClass.name, aggregateUlid);
@@ -164,17 +206,14 @@ export class AggregateRoot {
                 }
 
                 // The event store sends each version one time, in order. A gap means lost rows.
-                if (row.version !== aggregate.#version + 1) {
-                    throw usage(`the stored events of ${aggregateUlid} have a gap: version ${row.version} comes after version ${aggregate.#version}.`);
+                if (row.version !== version + 1) {
+                    throw usage(`the stored events of ${aggregateUlid} have a gap: version ${row.version} comes after version ${version}.`);
                 }
 
-                aggregate.#applyStored(rebuild(await eventClass(row.type), row, AggregateClass.name, aggregateUlid));
+                onEvent(rebuild(await eventClass(row.type), row, AggregateClass.name, aggregateUlid, locator.name));
+                version = row.version;
             }
         } while (!page.complete);
-
-        aggregate.#storedVersion = aggregate.#version;
-
-        return aggregate;
     }
 
     static async #forget(AggregateClass, aggregateUlid, name) {
@@ -235,6 +274,27 @@ export class AggregateRoot {
      * Changes the state for one event. Write this method in your aggregate.
      */
     applyEvents(event) {}
+
+    /**
+     * Adds metadata to each later event of this object, as event.meta.custom: for example the actor
+     * or the request ID. A second call adds its keys, and a key replaces the same key of an earlier call.
+     */
+    withMetadata(metadata) {
+        if (this.#ulid === null) {
+            throw usage('make an aggregate with load() or start(), not with new.');
+        }
+
+        if (this.#applying) {
+            throw usage('call withMetadata() in a command, not in applyEvents().');
+        }
+
+        const { custom, json } = addMetadata(this.#metadata, metadata, 'metadata');
+
+        this.#metadata = custom;
+        this.#metadataJson = json;
+
+        return this;
+    }
 
     /**
      * Adds the metadata to a copy of the event, applies the copy, and adds it to the new events.
@@ -314,12 +374,13 @@ export class AggregateRoot {
             this.constructor.name,
             this.#ulid,
             expectedVersion,
-            newEvents.map(({ event, json, schemaVersion }) => ({
+            newEvents.map(({ event, json, schemaVersion, metadataJson }) => ({
                 eventUlid: event.meta.eventUlid,
                 version: event.meta.version,
                 type: event.meta.type,
                 schemaVersion,
                 payload: json,
+                metadata: metadataJson,
                 createdAt: event.meta.createdAt,
             })),
             leased ? { token: this.#token } : undefined,
@@ -383,18 +444,28 @@ export class AggregateRoot {
             throw usage(`this ${type} object is recorded already. Make a new event object for each recordThat().`);
         }
 
-        const { payload, json } = payloadOf(event, type);
-        checkPayloadSize(type, json);
+        // fromHistory() accepts an event from the library, for example from history(). It keeps a part of its meta.
+        const given = !remember && isMadeEvent(event) ? event.meta : null;
+        const { payload, json } = payloadOf(event, type, given !== null);
+        const custom = given ? given.custom : this.#metadata;
+        const metadataJson = given ? null : this.#metadataJson;
+
+        // An event from the library passed this check already. After the upcasters, a stored event can be larger.
+        if (!given) {
+            checkPayloadSize(type, json, metadataJson);
+        }
 
         // Apply what the event store keeps: the aggregate and the consumers get a copy of the payload,
         // and load() gives the same values later.
         const copy = makeEvent(Object.getPrototypeOf(event), payload, {
-            eventUlid: ulid(),
+            eventUlid: given ? given.eventUlid : ulid(),
             type,
             aggregateType: this.constructor.name,
             aggregateUlid: this.#ulid,
+            store: given ? given.store : this.#storeName,
             version: this.#version + 1,
-            createdAt: new Date().toISOString(),
+            createdAt: given ? given.createdAt : new Date().toISOString(),
+            custom,
         });
 
         // Before the state changes: after #apply(), nothing may throw.
@@ -412,7 +483,7 @@ export class AggregateRoot {
             recorded.add(event);
         }
 
-        this.#newEvents.push({ event: copy, json, schemaVersion: version });
+        this.#newEvents.push({ event: copy, json, schemaVersion: version, metadataJson });
 
         return this;
     }

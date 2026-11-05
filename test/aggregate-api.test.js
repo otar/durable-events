@@ -208,7 +208,7 @@ describe('unsavedEvents', () => {
 });
 
 describe('reserved names', () => {
-    for (const name of ['version', 'ulid', 'unsavedEvents', 'recordThat', 'save']) {
+    for (const name of ['version', 'ulid', 'unsavedEvents', 'recordThat', 'save', 'withMetadata']) {
         it(`throws for an own field ${name}, at load() and at start()`, async () => {
             class Clash extends AggregateRoot {
                 [name] = 'mine';

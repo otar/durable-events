@@ -64,7 +64,7 @@ export async function deliver({ locator, aggregateType, aggregateTypes, aggregat
             }
 
             delivered = version;
-            batch = await rebuildRows(result.rows, aggregateType, aggregateUlid, aggregateTypes);
+            batch = await rebuildRows(result.rows, locator.name, aggregateType, aggregateUlid, aggregateTypes);
         }
     } catch (error) {
         // Free the lease at once, so that the next save() or redeliver() can deliver these events again.
@@ -122,7 +122,7 @@ export async function redeliverAggregate(locator, aggregateType, aggregateUlid, 
     let events;
 
     try {
-        events = await rebuildRows(claim.rows, aggregateType, aggregateUlid, aggregateTypes);
+        events = await rebuildRows(claim.rows, locator.name, aggregateType, aggregateUlid, aggregateTypes);
     } catch (error) {
         await callStore(locator, 'ack', aggregateUlid, token, claim.delivered, true).catch(() => {});
         throw error;
@@ -189,7 +189,7 @@ export async function replay(options = {}) {
             break;
         }
 
-        const events = await rebuildRows(page.rows, null, null);
+        const events = await rebuildRows(page.rows, locator.name);
         const failures = [];
         const stop = await runConsumers(instances, events, failures, (event) => forgotten.has(keyOf(locator, event.meta.aggregateUlid)));
 
@@ -277,7 +277,8 @@ async function runConsumers(consumers, events, failures, isForgotten) {
 }
 
 // The rows of one aggregate: with its type and ULID. The rows of replay(): with the stored type and ULID of each row.
-async function rebuildRows(rows, aggregateType, aggregateUlid, aggregateTypes) {
+// store is the name of the event store instance. Without aggregateType and aggregateUlid, the values come from each row.
+async function rebuildRows(rows, store, aggregateType = null, aggregateUlid = null, aggregateTypes = undefined) {
     const events = [];
 
     for (const row of rows) {
@@ -288,7 +289,7 @@ async function rebuildRows(rows, aggregateType, aggregateUlid, aggregateTypes) {
             );
         }
 
-        events.push(rebuild(await eventClass(row.type), row, aggregateType ?? row.aggregate_type, aggregateUlid ?? row.aggregate_ulid));
+        events.push(rebuild(await eventClass(row.type), row, aggregateType ?? row.aggregate_type, aggregateUlid ?? row.aggregate_ulid, store));
     }
 
     return events;
@@ -327,7 +328,10 @@ function keyOf(locator, aggregateUlid) {
     return `${locator.binding}\u0000${locator.name}\u0000${aggregateUlid}`;
 }
 
-function checkOptions(method, options, names) {
+/**
+ * Throws an error for options that are not an object, and for an unknown option, for example a typo.
+ */
+export function checkOptions(method, options, names) {
     if (options === null || typeof options !== 'object') {
         throw usage(`${method}() needs an object with the options.`);
     }
