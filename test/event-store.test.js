@@ -370,8 +370,10 @@ describe('stats()', () => {
         await expireLeases(name);
         expect((await stub(name).stats()).stoppedDeliveries).toBe(2);
 
-        // A forgotten aggregate has nothing to deliver.
-        await stub(name).forget(second);
-        expect((await stub(name).stats()).stoppedDeliveries).toBe(1);
+        // forget() during an active delivery keeps the row. After the lease expires, the row is still not a stopped delivery.
+        const third = await seed(name, 1, ulid());
+        await stub(name).forget(third);
+        await expireLeases(name);
+        expect(await stub(name).stats()).toMatchObject({ pendingDeliveries: 3, stoppedDeliveries: 2 });
     });
 });

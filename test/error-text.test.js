@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from 'vitest';
-import { ConsumerError, DurableEventsError, EventConsumer, redeliver, replay, setupDurableEvents, testEvent, ulid } from '../src/index.js';
+import { ConsumerError, DurableEventsError, EventConsumer, redeliver, replay, setupDurableEvents, stats, testEvent, ulid } from '../src/index.js';
 import UserAggregateRoot from './fixtures/aggregates/UserAggregateRoot.js';
 import UserCreated from './fixtures/events/UserCreated.js';
 import UserMarkedActive from './fixtures/events/UserMarkedActive.js';
@@ -68,6 +68,54 @@ describe('ConsumerError', () => {
     });
 });
 
+describe('a consumer that throws a value that is not an Error', () => {
+    class Thrower extends EventConsumer {
+        handle() {
+            throw Object.create(null);
+        }
+    }
+
+    class Fine extends EventConsumer {
+        handle() {}
+    }
+
+    it('gives a ConsumerError and frees the lease, for one consumer', async () => {
+        setupDurableEvents({ events, consumers: [Thrower] });
+        const store = `errors-${ulid()}`;
+
+        const error = await caught(() => UserAggregateRoot.store(store).start().create('otar@example.com', 'hash').save(), 'CONSUMER_FAILED');
+        expect(error.message).toContain('Cause: a value of the type object');
+        expect(await stats({ store })).toMatchObject({ pendingDeliveries: 1, stoppedDeliveries: 1 });
+    });
+
+    it('gives a ConsumerError, and the failed consumer is behind, for two consumers', async () => {
+        setupDurableEvents({ events, consumers: [Fine, Thrower] });
+        const store = `errors-${ulid()}`;
+
+        await caught(() => UserAggregateRoot.store(store).start().create('otar@example.com', 'hash').save(), 'CONSUMER_FAILED');
+        expect(await stats({ store })).toMatchObject({ pendingDeliveries: 0, behind: 1 });
+    });
+
+    it('gives a ConsumerError for an Error with a symbol as its message', async () => {
+        class SymbolThrower extends EventConsumer {
+            handle() {
+                const error = new Error('down');
+                error.message = Symbol('down');
+                throw error;
+            }
+        }
+
+        setupDurableEvents({ events, consumers: [SymbolThrower] });
+        const store = `errors-${ulid()}`;
+
+        const error = await caught(() => UserAggregateRoot.store(store).start().create('otar@example.com', 'hash').save(), 'CONSUMER_FAILED');
+        expect(error.message).toContain('Cause: Error: Symbol(down)');
+        expect(error.toJSON().cause).toMatchObject({ name: 'Error', message: 'Symbol(down)' });
+
+        await caught(() => replay({ store, consumers: [SymbolThrower] }), 'CONSUMER_FAILED');
+    });
+});
+
 describe('error messages for values that are not valid', () => {
     it('give USAGE, not a TypeError, for a symbol or an object without a prototype', async () => {
         setupDurableEvents({ events, consumers: [FailingProjection] });
@@ -75,6 +123,8 @@ describe('error messages for values that are not valid', () => {
 
         await caught(() => replay({ limit: bad }), 'USAGE');
         await caught(() => replay({ after: Object.create(null) }), 'USAGE');
+        await caught(() => replay({ createdFrom: bad }), 'USAGE');
+        await caught(() => replay({ createdBefore: Object.create(null) }), 'USAGE');
         await caught(() => redeliver({ limit: bad }), 'USAGE');
         await caught(() => UserAggregateRoot.history(ulid(), { after: bad }), 'USAGE');
         await caught(() => UserAggregateRoot.load(bad), 'INVALID_ULID');

@@ -317,7 +317,7 @@ export interface Stats {
     /** The number of aggregates with a delivery that is not complete. This includes the deliveries that run now. */
     pendingDeliveries: number;
     /**
-     * The number of deliveries that wait without an active lease: each consumer failed, or the Worker stopped.
+     * The number of deliveries that wait without an active lease: each consumer failed, an event cannot load, or the Worker stopped.
      * redeliver() takes them. A healthy instance shows 0, also when it is busy.
      */
     stoppedDeliveries: number;

@@ -582,7 +582,7 @@ A consumer runs in the request of `save()`. Slow work, for example a call to ano
 {
     "queues": {
         "producers": [{ "binding": "ORDER_QUEUE", "queue": "my-app-orders" }],
-        "consumers": [{ "queue": "my-app-orders" }]
+        "consumers": [{ "queue": "my-app-orders", "max_retries": 10, "retry_delay": 60, "dead_letter_queue": "my-app-orders-failed" }]
     }
 }
 ```
@@ -616,6 +616,7 @@ The queue consumer reads each event with `history()`:
 
 ```js
 // src/index.js
+import './event-sourcing.js';
 import OrderAggregateRoot from './aggregates/OrderAggregateRoot.js';
 import { notifyWarehouse } from './warehouse.js';
 
@@ -652,7 +653,8 @@ export default {
 
 - Send only IDs, not the payload. One queue message can have 128 KB at most, but a payload can have 1,900,000 bytes. Also, the queue then keeps no personal data after `forget()`.
 - The queue gives a message at least once, and the library also gives an event at least once. Thus the slow work needs an idempotency key, for example `eventUlid`.
-- If the queue fails, `ForwardOrders` is behind, and it catches up later. The other consumers continue.
+- If the queue fails, `ForwardOrders` is behind, and it catches up later. The other consumers continue. If `ForwardOrders` is the only consumer, the delivery stops, and `redeliver()` tries it again.
+- After `max_retries` tries, Cloudflare moves the message to the dead letter queue. Without a dead letter queue, Cloudflare deletes the message, and the library does not send the event again. Thus give each queue a dead letter queue, and examine its messages.
 
 ## Use
 
@@ -1445,7 +1447,7 @@ Each error that the library makes is a `DurableEventsError` with a `code`. Use t
 | `event` | The event at which the consumer failed. |
 | `events` | The events of the failed call: the failed event. |
 | `failures` | One `{ consumer, cause, event }` item for each consumer that failed. |
-| `undelivered` | The metadata (`eventUlid`, `type`, `aggregateUlid`, `version`) of the events that the next delivery gives again to all consumers. If only some consumers failed, it is empty: the failed consumers catch up later. |
+| `undelivered` | The metadata (`eventUlid`, `type`, `aggregateType`, `aggregateUlid`, `store`, `version`) of the events that the next delivery gives again to all consumers. If only some consumers failed, it is empty: the failed consumers catch up later. |
 | `resumeAfter` | From `replay()` and `rebuild()`. For `replay()`: all consumers have the events up to this sequence number, thus call `replay()` with `after: error.resumeAfter`. For `rebuild()`: the position that the rebuild committed. The next `rebuild()` call continues after it. |
 | `sequence` | From `replay()` and `rebuild()`: the sequence number of the failed event. For `rebuild()`, `rebuild({ consumer, skip: error.sequence })` skips this event. |
 | `cause` | The original error. |
@@ -1484,7 +1486,7 @@ After a failure, the event store writes more rows:
 - Each consumer that fails while other consumers continue writes 1 row in the table `behind`.
 - A catch-up writes 2 rows: 1 for its lease, and 1 for its result. Each more page of 100 events writes 1 row.
 - A failed catch-up writes 2 rows. Two rules limit these writes during an outage. The wait after each failure grows up to 1 hour. And one `redeliver()` call stops the other catch-ups of a failed consumer.
-- A stopped delivery writes 2 rows at each try: 1 for its lease, and 1 for its result. It has no wait, thus each `redeliver()` call tries it again. With a cron every 5 minutes, one stopped delivery writes 576 rows each day. 100 stopped deliveries write approximately 57,600 rows each day. Thus watch `stats().stoppedDeliveries`, and repair the consumers fast.
+- A stopped delivery writes 2 rows at each try: 1 for its lease, and 1 for its result. It has no wait, thus each `redeliver()` call tries it again. With a cron every 5 minutes, one stopped delivery writes 576 rows each day. One call tries at most `limit` stopped deliveries, thus it writes at most 2 rows for each unit of `limit`. With the default `limit` of 100 and a cron every 5 minutes, the stopped deliveries write at most 57,600 rows each day. Thus watch `stats().stoppedDeliveries`, and repair the consumers fast.
 
 These numbers are measured in local workerd.
 
@@ -1502,7 +1504,7 @@ const { databaseSize, lastSequence, pendingDeliveries, stoppedDeliveries, behind
 - `databaseSize`: the size of the database in bytes. Compare it with the limit of the instance. Then you get a warning before `save()` fails with `SQLITE_FULL`.
 - `lastSequence`: the sequence number of the last stored event.
 - `pendingDeliveries`: the number of aggregates with a delivery that is not complete. This includes the deliveries that run now. Thus a busy, healthy instance shows a value above 0.
-- `stoppedDeliveries`: the number of deliveries that wait without an active lease. Each consumer failed, or the Worker stopped during the delivery. A healthy instance shows 0, also when it is busy. Use this value for an alert. Read the errors in the result of `redeliver()`, or in `listBehind()`.
+- `stoppedDeliveries`: the number of deliveries that wait without an active lease. Each consumer failed, an event cannot load (see [Poison events](#poison-events)), or the Worker stopped during the delivery. A healthy instance shows 0, also when it is busy. Use this value for an alert. Read the errors in the result of `redeliver()`, or in `listBehind()`.
 - `behind`: the number of consumers that are behind, counted once for each aggregate. `oldestBehindSince`: the time of the oldest first failure, or `null`. If `behind` does not go back to 0, read `listBehind()`.
 - `rebuilding`: the names of the consumers that a rebuild pauses.
 

@@ -122,8 +122,9 @@ export function textOf(value) {
     }
 }
 
+// The name and the message of an Error can also be other values than strings.
 function causeText(cause) {
-    return cause instanceof Error ? `${cause.name}: ${cause.message}` : textOf(cause);
+    return cause instanceof Error ? `${textOf(cause.name)}: ${textOf(cause.message)}` : textOf(cause);
 }
 
 function describe(cause) {
@@ -131,9 +132,19 @@ function describe(cause) {
         return textOf(cause);
     }
 
-    return typeof cause.stack === 'string'
-        ? { name: cause.name, message: cause.message, stack: cause.stack }
-        : { name: cause.name, message: cause.message };
+    const text = { name: textOf(cause.name), message: textOf(cause.message) };
+    const stack = stackOf(cause);
+
+    return stack === undefined ? text : { ...text, stack };
+}
+
+// V8 makes the stack text when the code reads it. For a message that is a symbol, this throws.
+function stackOf(cause) {
+    try {
+        return typeof cause.stack === 'string' ? cause.stack : undefined;
+    } catch {
+        return undefined;
+    }
 }
 
 function hide(target, key, value) {

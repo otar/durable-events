@@ -743,7 +743,7 @@ async function replayFilter({ types, aggregateUlid, until, createdFrom, createdB
 
             // A year after 9999 has another text form, thus the text compare in the event store fails for it.
             if (Number.isNaN(time.getTime()) || time.getUTCFullYear() < 0 || time.getUTCFullYear() > 9999) {
-                throw usage(`replay() needs "${key}" as a Date or an ISO 8601 string from the years 0 to 9999, not ${value}.`);
+                throw usage(`replay() needs "${key}" as a Date or an ISO 8601 string from the years 0 to 9999, not ${textOf(value)}.`);
             }
 
             filter[key] = time.toISOString();
@@ -966,11 +966,12 @@ function hide(target, key, value) {
 }
 
 // An error as the event store keeps it: a name and a message, without a stack or a payload.
+// textOf(), not String(): a consumer can throw any value, also a symbol or an object without a prototype.
 function errorOf(cause, consumer = undefined) {
-    const name = cause instanceof Error ? cause.name : 'Error';
-    const message = cause instanceof Error ? cause.message : String(cause);
+    const name = cause instanceof Error ? textOf(cause.name) : 'Error';
+    const message = textOf(cause instanceof Error ? cause.message : cause);
 
-    return { name: String(name), message: consumer ? `${consumer}: ${message}` : String(message) };
+    return { name, message: consumer ? `${consumer}: ${message}` : message };
 }
 
 function addActive(key, token) {
