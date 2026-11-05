@@ -13,13 +13,13 @@ This README is the reference. [CHANGELOG.md](CHANGELOG.md) lists the changes of 
 ## Install
 
 ```bash
-npm install github:otar/durable-events#v0.3.0
+npm install github:otar/durable-events#v0.4.0
 ```
 
 The repository is private. Thus git needs credentials for GitHub, for example an SSH key. With an SSH key, you can also give the SSH URL:
 
 ```bash
-npm install git+ssh://git@github.com/otar/durable-events.git#v0.3.0
+npm install git+ssh://git@github.com/otar/durable-events.git#v0.4.0
 ```
 
 Then install the build tools:

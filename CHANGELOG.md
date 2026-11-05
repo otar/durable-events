@@ -4,6 +4,8 @@ This file lists the changes of each version. The format follows [Keep a Changelo
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-11-05
+
 ### Added
 
 - `withMetadata(metadata)` on an aggregate, and `event.meta.custom`. Metadata is data about a command, for example the actor or the request ID. `withMetadata()` adds it to each later event of the aggregate object. The event store keeps it apart from the payload, in the new column `metadata` of the `events` table.
@@ -196,7 +198,8 @@ The event store adds the column `schema_version` itself. The events of version 0
 - A retry of `append()` after a lost response does not store the events two times.
 - One `save()` at a time for one aggregate object. An event that `recordThat()` adds during `save()` stays for the next `save()`.
 
-[Unreleased]: https://github.com/otar/durable-events/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/otar/durable-events/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/otar/durable-events/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/otar/durable-events/compare/a583443...v0.3.0
 [0.2.0]: https://github.com/otar/durable-events/compare/4664d85...a583443
 [0.1.0]: https://github.com/otar/durable-events/commits/4664d85
