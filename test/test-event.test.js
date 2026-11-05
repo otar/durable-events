@@ -139,11 +139,21 @@ describe('testEvent()', () => {
             { version: 1.5 },
             { createdAt: 'yesterday' },
             { createdAt: 42 },
+            { createdAt: 'March 1, 2026' },
+            { createdAt: '2026-02-30T00:00:00.000Z' },
+            { createdAt: '2026-01-01T00:00:00Z' },
             { custom: [] },
             { custom: { at: new Date() } },
+            { eventUlid: null },
+            { store: null },
+            { version: null },
+            { createdAt: null },
+            { custom: null },
         ]) {
             await caught(() => testEvent(new UserMarkedActive(), meta), 'USAGE');
         }
+
+        await caught(() => testEvent(new UserMarkedActive(), []), 'USAGE');
 
         const error = await caught(() => testEvent(new UserMarkedActive(), { typo: 1 }), 'USAGE');
         expect(error.message).toContain('"typo"');
@@ -202,6 +212,12 @@ describe('fromHistory() with events that have meta', () => {
         const trial = TrialAggregateRoot.fromHistory(ulid(), history).end();
         expect(trial.unsavedEvents).toHaveLength(1);
         expect(trial.unsavedEvents[0].meta.createdAt).toBe('2026-01-20T00:00:00.000Z');
+    });
+
+    it('does not keep the meta of an object that the library did not make', () => {
+        const forged = Object.defineProperty(new UserMarkedActive(), 'meta', { value: { eventUlid: ulid(), store: 'tenant-1' } });
+
+        expect(() => UserAggregateRoot.fromHistory(ulid(), [new UserCreated('otar@example.com', 'hash'), forged])).toThrow('"meta" is reserved');
     });
 
     it('still rejects an event from the library in recordThat()', () => {

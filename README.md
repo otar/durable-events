@@ -315,6 +315,7 @@ Rules for metadata:
 - The metadata is a plain object with JSON values, the same as a payload.
 - `withMetadata()` copies the object. A second call adds its keys. A key replaces the same key of an earlier call.
 - The metadata stays on the aggregate object for all later commands, also after `save()`.
+- Call `withMetadata()` before a command or in a command. In `applyEvents()`, it throws an error, the same as `recordThat()`.
 - Put domain data in the payload, for example the user that approves an order. Use metadata for audits and for tracing.
 - The payload and the metadata of one event must be 1,900,000 bytes or less together.
 - `forget()` erases the metadata with the payload (see [Secrets and personal data](#secrets-and-personal-data)).
@@ -969,7 +970,7 @@ The meta values of `testEvent()`:
 | `createdAt` | The current time |
 | `custom` | `{}` |
 
-The `type` comes from the class of the event. `testEvent()` needs `configure()`, the same as `fromHistory()`. Use `testEvent()` only in tests. In production code, `recordThat()` makes the events.
+The `type` comes from the class of the event. A given `createdAt` must have the form of `toISOString()`, for example `'2026-01-01T00:00:00.000Z'`. This is the form that `recordThat()` stores. `testEvent()` needs `configure()`, the same as `fromHistory()`. Use `testEvent()` only in tests. In production code, `recordThat()` makes the events.
 
 ## Tests
 

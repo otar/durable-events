@@ -129,6 +129,16 @@ export async function readHistory(id: string): Promise<void> {
 
     // @ts-expect-error metadata is an object
     user.withMetadata('text');
+
+    // An interface type has no index signature. withMetadata() and testEvent() accept it.
+    interface RequestContext {
+        actorUlid: string;
+        requestId: string;
+    }
+
+    const context: RequestContext = { actorUlid: id, requestId: 'abc' };
+    user.withMetadata(context);
+    testEvent(new UserRegistered('Ada'), { custom: context });
 }
 
 export async function handle(id: string): Promise<void> {

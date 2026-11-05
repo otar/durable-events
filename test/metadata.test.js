@@ -145,6 +145,42 @@ describe('withMetadata()', () => {
         expect(user.unsavedEvents[0].meta.custom).toEqual({ ok: 1 });
     });
 
+    it('keeps a "__proto__" key as a plain property, also after save() and load()', async () => {
+        const name = newStore();
+        const users = UserAggregateRoot.store(name);
+        const user = users.start();
+
+        await user.withMetadata(JSON.parse('{"__proto__": {"x": 1}, "nested": {"__proto__": {"y": 2}}}')).create('otar@example.com', 'hash').save();
+
+        for (const custom of [user.history[0].meta.custom, (await users.load(user.ulid)).history[0].meta.custom]) {
+            expect(Object.hasOwn(custom, '__proto__')).toBe(true);
+            expect(Object.getPrototypeOf(custom)).toBe(Object.prototype);
+            expect(Object.hasOwn(custom.nested, '__proto__')).toBe(true);
+            expect(custom.x).toBeUndefined();
+        }
+
+        expect((await storedRows(name, user.ulid))[0].metadata).toBe('{"__proto__":{"x":1},"nested":{"__proto__":{"y":2}}}');
+    });
+
+    it('throws for a key that is not enumerable', async () => {
+        const metadata = Object.defineProperty({ actorUlid: 'actor-1' }, 'secret', { value: 'x', enumerable: false });
+        const error = await caught(() => UserAggregateRoot.start().withMetadata(metadata), 'USAGE');
+
+        expect(error.message).toContain('metadata.secret is not enumerable');
+    });
+
+    it('throws in applyEvents(), the same as recordThat()', async () => {
+        class LeakyUserAggregateRoot extends UserAggregateRoot {
+            applyEvents(event) {
+                super.applyEvents(event);
+                this.withMetadata({ version: event.meta.version });
+            }
+        }
+
+        const error = await caught(() => LeakyUserAggregateRoot.start().create('otar@example.com', 'hash'), 'USAGE');
+        expect(error.message).toContain('call withMetadata() in a command, not in applyEvents()');
+    });
+
     it('counts the metadata in the size limit of one event', async () => {
         const user = UserAggregateRoot.start().withMetadata({ blob: 'm'.repeat(1_000_000) });
         const error = await caught(() => user.create('x'.repeat(950_000), 'hash'), 'PAYLOAD_TOO_LARGE');
@@ -186,6 +222,25 @@ describe('meta.custom after the save()', () => {
         seen.length = 0;
         await replay({ store: name, consumers: [Recorder] });
         expect(seen.map((event) => event.meta.custom)).toEqual([{ ip: '192.0.2.1' }]);
+    });
+
+    it('gives the stored meta to the events that the delivery reads from the event store', async () => {
+        const name = newStore();
+        const user = UserAggregateRoot.store(name).start().withMetadata({ actorUlid: 'actor-1' });
+
+        configure({ events, consumers: [Recorder, Failing] });
+        failing = true;
+        await caught(() => user.create('otar@example.com', 'hash').save(), 'CONSUMER_FAILED');
+
+        // The next save() delivers version 1 again. Both events come from a page of ack(), not from memory.
+        failing = false;
+        seen.length = 0;
+        await user.withMetadata({ requestId: 'request-2' }).markActive().save();
+
+        expect(seen.map(({ meta }) => [meta.version, meta.aggregateType, meta.aggregateUlid, meta.store, meta.custom])).toEqual([
+            [1, 'UserAggregateRoot', user.ulid, name, { actorUlid: 'actor-1' }],
+            [2, 'UserAggregateRoot', user.ulid, name, { actorUlid: 'actor-1', requestId: 'request-2' }],
+        ]);
     });
 
     it('erases the metadata with the payload in forget()', async () => {

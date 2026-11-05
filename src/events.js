@@ -63,6 +63,12 @@ export function addMetadata(current, metadata, path) {
         throw usage(`${path} has a property with a symbol key. The event store keeps only properties with string keys.`);
     }
 
+    const hidden = Object.getOwnPropertyNames(metadata).find((key) => !Object.prototype.propertyIsEnumerable.call(metadata, key));
+
+    if (hidden !== undefined) {
+        throw usage(`${path}.${hidden} is not enumerable. The event store keeps only enumerable properties.`);
+    }
+
     const custom = deepFreeze({ ...current, ...withDepthCheck(path, () => copyObject(metadata, path)) });
 
     return { custom, json: Object.keys(custom).length > 0 ? JSON.stringify(custom) : null };
@@ -77,7 +83,7 @@ export function checkPayloadSize(name, json, metadataJson = null) {
     if (bytes > MAX_PAYLOAD_BYTES) {
         throw new DurableEventsError(
             'PAYLOAD_TOO_LARGE',
-            `durable-events: the payload ${metadataJson === null ? '' : 'and the metadata '}of ${name} have ${bytes} bytes. The maximum is ${MAX_PAYLOAD_BYTES}.`,
+            `durable-events: the payload ${metadataJson === null ? `of ${name} has` : `and the metadata of ${name} have`} ${bytes} bytes. The maximum is ${MAX_PAYLOAD_BYTES}.`,
         );
     }
 }

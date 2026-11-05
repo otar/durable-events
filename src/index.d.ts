@@ -98,7 +98,7 @@ export class AggregateRoot {
      * Adds metadata to each later event of this object, as event.meta.custom. A second call adds its keys,
      * and a key replaces the same key of an earlier call. The values must be JSON values.
      */
-    withMetadata(metadata: Record<string, unknown>): this;
+    withMetadata(metadata: object): this;
 
     /**
      * Adds the metadata to a copy of the event, applies the copy, and adds it to the new events.
@@ -397,7 +397,7 @@ export interface TestEventMeta {
     /** The default is the current time. */
     createdAt?: string;
     /** The default is an empty object. */
-    custom?: Record<string, unknown>;
+    custom?: object;
 }
 
 /**

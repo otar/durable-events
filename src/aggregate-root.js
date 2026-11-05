@@ -284,6 +284,10 @@ export class AggregateRoot {
             throw usage('make an aggregate with load() or start(), not with new.');
         }
 
+        if (this.#applying) {
+            throw usage('call withMetadata() in a command, not in applyEvents().');
+        }
+
         const { custom, json } = addMetadata(this.#metadata, metadata, 'metadata');
 
         this.#metadata = custom;
@@ -444,8 +448,12 @@ export class AggregateRoot {
         const given = !remember && isMadeEvent(event) ? event.meta : null;
         const { payload, json } = payloadOf(event, type, given !== null);
         const custom = given ? given.custom : this.#metadata;
-        const metadataJson = given ? addMetadata(NO_METADATA, custom, 'metadata').json : this.#metadataJson;
-        checkPayloadSize(type, json, metadataJson);
+        const metadataJson = given ? null : this.#metadataJson;
+
+        // An event from the library passed this check already. After the upcasters, a stored event can be larger.
+        if (!given) {
+            checkPayloadSize(type, json, metadataJson);
+        }
 
         // Apply what the event store keeps: the aggregate and the consumers get a copy of the payload,
         // and load() gives the same values later.

@@ -15,7 +15,7 @@ export function testEvent(event, meta = {}) {
         throw usage('testEvent() needs an event object.');
     }
 
-    if (meta === null || typeof meta !== 'object') {
+    if (meta === null || typeof meta !== 'object' || Array.isArray(meta)) {
         throw usage('testEvent() needs an object with the meta values as its second argument.');
     }
 
@@ -27,17 +27,19 @@ export function testEvent(event, meta = {}) {
 
     const type = eventName(event);
     const { payload, json } = payloadOf(event, type);
-    const { custom, json: metadataJson } = addMetadata(NO_METADATA, meta.custom ?? {}, 'custom');
+    // A value of undefined gets the default. Each other value must be valid, also null.
+    const given = (key, fallback) => (meta[key] === undefined ? fallback() : meta[key]);
+    const { custom, json: metadataJson } = addMetadata(NO_METADATA, given('custom', () => ({})), 'custom');
     checkPayloadSize(type, json, metadataJson);
 
     const values = {
-        eventUlid: meta.eventUlid ?? ulid(),
+        eventUlid: given('eventUlid', ulid),
         type,
-        aggregateType: meta.aggregateType ?? 'TestAggregateRoot',
-        aggregateUlid: meta.aggregateUlid ?? ulid(),
-        store: meta.store ?? 'global',
-        version: meta.version ?? 1,
-        createdAt: meta.createdAt ?? new Date().toISOString(),
+        aggregateType: given('aggregateType', () => 'TestAggregateRoot'),
+        aggregateUlid: given('aggregateUlid', ulid),
+        store: given('store', () => 'global'),
+        version: given('version', () => 1),
+        createdAt: given('createdAt', () => new Date().toISOString()),
         custom,
     };
 
@@ -57,8 +59,10 @@ export function testEvent(event, meta = {}) {
         throw usage(`testEvent() needs "version" as an integer of 1 or more, not ${values.version}.`);
     }
 
-    if (typeof values.createdAt !== 'string' || Number.isNaN(Date.parse(values.createdAt))) {
-        throw usage(`testEvent() needs "createdAt" as an ISO 8601 time, not ${values.createdAt}.`);
+    // Only the form of recordThat(), for example '2026-01-01T00:00:00.000Z'. Date.parse() also accepts
+    // other forms, and it changes a day that does not exist, for example February 30, to another day.
+    if (typeof values.createdAt !== 'string' || Number.isNaN(Date.parse(values.createdAt)) || new Date(values.createdAt).toISOString() !== values.createdAt) {
+        throw usage(`testEvent() needs "createdAt" in the form of toISOString(), for example '2026-01-01T00:00:00.000Z', not ${values.createdAt}.`);
     }
 
     return makeEvent(Object.getPrototypeOf(event), payload, values);
