@@ -310,7 +310,7 @@ function requireConsumers(method) {
 // The name of an event store instance. It is also the value of event.meta.store.
 function checkStore(method, store) {
     if (typeof store !== 'string' || store === '') {
-        throw usage(`${method}() needs "store" as a string that is not empty, not ${store}.`);
+        throw usage(`${method}() needs "store" as a string that is not empty.`);
     }
 }
 

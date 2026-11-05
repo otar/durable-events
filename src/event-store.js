@@ -340,8 +340,8 @@ export class EventStore extends DurableObject {
 
         if (!row) {
             // Without a row, the events before the batch are delivered. The batch itself is not: an earlier try
-            // without a token (no consumers) can have stored it. If a delivery
-            // got the batch already, the consumers get it again: delivery is at least once.
+            // without a token can have stored it, for example a save() before setupDurableEvents() added consumers.
+            // If a delivery got the batch already, the consumers get it again: delivery is at least once.
             sql.exec('INSERT INTO deliveries (aggregate_ulid, delivered, lease, lease_until) VALUES (?, ?, ?, ?)', aggregateUlid, expectedVersion, token, now + LEASE_MS);
             return { delivered: expectedVersion };
         }

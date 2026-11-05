@@ -153,9 +153,9 @@ export function rebuild(eventClass, row, aggregateType, aggregateUlid, store) {
     });
 }
 
-// A row without metadata has null: an event without metadata, or an event that is older than the metadata column.
+// The metadata column of an event without metadata has null.
 function storedMetadata(row) {
-    if (row.metadata === null || row.metadata === undefined) {
+    if (row.metadata === null) {
         return NO_METADATA;
     }
 

@@ -184,6 +184,7 @@ The payload of an event is the set of its own enumerable properties. Use only JS
 - The names `meta` and `constructor` are reserved. An event must not have own properties with these names.
 - The library does not run the constructor for the copy or for a stored event.
 - You can record an event object only one time. Make a new event object for each `recordThat()`.
+- Make each event with `new` and its event class. An object with another object as its prototype causes an error, for example `Object.create(event)`.
 
 The library adds a read-only `event.meta` to the copy:
 
@@ -389,7 +390,7 @@ Rules for metadata:
 - The payload and the metadata of one event must be 1,900,000 bytes or less together.
 - `forget()` erases the metadata with the payload (see [Secrets and personal data](#secrets-and-personal-data)).
 - `ConsumerError.toJSON()` does not include the metadata. The upcasters do not change it.
-- An event without metadata has an empty object in `event.meta.custom`. This includes the events from before the metadata column.
+- An event without metadata has an empty object in `event.meta.custom`.
 
 A reactor can give the metadata of its event to the new events, with the ULID of its event as the cause:
 
@@ -488,8 +489,13 @@ export default class UserProjection extends EventConsumer {
         }
     }
 
-    // forget() of an aggregate calls this method.
-    async forget(aggregateUlid) {
+    // forget() of an aggregate calls this method, for each aggregate type.
+    async forget(aggregateUlid, aggregateType) {
+        // Two aggregates of different classes can have the same ULID (see Retries and duplicates).
+        if (aggregateType !== 'UserAggregateRoot') {
+            return;
+        }
+
         await env.DB.prepare('DELETE FROM users WHERE ulid = ?').bind(aggregateUlid).run();
     }
 }
@@ -751,8 +757,8 @@ export default class OpenInvoice extends EventConsumer {
             // One event, one invoice: the second run uses the same ULID.
             await InvoiceAggregateRoot.start(event.meta.eventUlid).open(event.meta.aggregateUlid, event.total).save();
         } catch (error) {
-            // An earlier run stored the invoice already.
-            if (error instanceof ConcurrencyError) {
+            // An earlier run stored the invoice already, or forget() erased it after that run.
+            if (error instanceof ConcurrencyError || error.code === 'AGGREGATE_FORGOTTEN') {
                 return;
             }
 
@@ -769,8 +775,9 @@ export default class OpenInvoice extends EventConsumer {
 ```
 
 - The second run gets a `ConcurrencyError`, because the ULID has events already. The reactor then does nothing.
+- After `forget()` of the invoice, the next run gets an error with the code `AGGREGATE_FORGOTTEN`. This also means that an earlier run made the invoice. Without this check, each redelivery and each `replay()` of the order event fails.
 - Catch the `ConsumerError` of the new aggregate. Else the delivery of the order stops, and the consumers after the reactor wait.
-- Use the ULID of an event for one new aggregate only. If two reactors make an aggregate for the same event, use this rule in one of them only. Else the second reactor gets a `ConcurrencyError` at its first run, and its aggregate is never made.
+- Use the ULID of an event for one new aggregate only. A second aggregate can also need the same event. Then let a second reactor react to an event of the first new aggregate, for example `InvoiceOpened`. The second reactor uses the ULID of that event.
 
 ### A create request that comes again
 
@@ -791,6 +798,10 @@ export async function createUser(request) {
     try {
         await UserAggregateRoot.start(ulid).create(email).save();
     } catch (error) {
+        if (error.code === 'AGGREGATE_FORGOTTEN') {
+            return new Response('Gone', { status: 410 });
+        }
+
         if (!(error instanceof ConcurrencyError)) {
             throw error;
         }
@@ -815,6 +826,8 @@ export async function createUser(request) {
 
 Handle a `ConsumerError` as in [Use](#use). With this rule, a client can also send the request again after a `ConsumerError`.
 
+The check finds an aggregate of another class only in the same event store instance. A client can also send the ULID of an aggregate in another instance, for example of a `'per-aggregate'` class. Then two aggregates have the same ULID. Thus a consumer must erase only the data of its own aggregate type in `forget()`, as `UserProjection` does (see [Consumers](#consumers)).
+
 ### Lost updates
 
 Two people load the same order. The first person changes the address and saves. Then the second person changes the address and saves. The second change replaces the first change, but the second person did not see the first change. The version check of `save()` does not stop this, because each request loads the latest version.
@@ -823,10 +836,14 @@ Thus send the version to the client, and let the client send it back with each c
 
 ```js
 // src/order-address.js
-import { ConcurrencyError } from 'durable-events';
+import { ConcurrencyError, ConsumerError, isUlid } from 'durable-events';
 import OrderAggregateRoot from './aggregates/OrderAggregateRoot.js';
 
 export async function getOrder(orderUlid) {
+    if (!isUlid(orderUlid)) {
+        return new Response('Not found', { status: 404 });
+    }
+
     const order = await OrderAggregateRoot.load(orderUlid);
 
     if (order.version === 0) {
@@ -841,6 +858,10 @@ export async function changeAddress(request, orderUlid) {
 
     if (expected === null) {
         return new Response('The If-Match header is necessary.', { status: 428 });
+    }
+
+    if (!isUlid(orderUlid)) {
+        return new Response('Not found', { status: 404 });
     }
 
     const order = await OrderAggregateRoot.load(orderUlid);
@@ -860,6 +881,12 @@ export async function changeAddress(request, orderUlid) {
         // Another request changed the order between load() and save().
         if (error instanceof ConcurrencyError) {
             return new Response('The order changed. Load it again.', { status: 412 });
+        }
+
+        // The change is stored, but a consumer failed. The client gets the new version.
+        if (error instanceof ConsumerError) {
+            console.error(error.toJSON());
+            return new Response(null, { status: 202, headers: { ETag: `"${order.version}"` } });
         }
 
         throw error;

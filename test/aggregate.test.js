@@ -163,6 +163,9 @@ describe('AggregateRoot', () => {
         // An event as the prototype: the stored payload would not have the values of the prototype.
         expect(() => user.recordThat(Object.create(new UserCreated('other@example.com', 'hash')))).toThrow('has another object as its prototype');
         expect(() => user.recordThat(Object.create(user.unsavedEvents[0]))).toThrow('has another object as its prototype');
+
+        // A plain object as the prototype: the class is Object, which is not in the events folder.
+        expect(() => user.recordThat(Object.create({ email: 'other@example.com' }))).toThrow('Object is not an event class from the events folder');
         expect(user.version).toBe(1);
     });
 

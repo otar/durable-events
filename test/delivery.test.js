@@ -1,6 +1,6 @@
 import { env } from 'cloudflare:workers';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { ConcurrencyError, ConsumerError, DurableEventsError, EventConsumer, redeliver, setupDurableEvents, ulid } from '../src/index.js';
+import { ConcurrencyError, ConsumerError, DurableEventsError, EventConsumer, redeliver, replay, setupDurableEvents, ulid } from '../src/index.js';
 import NoteAggregateRoot from './fixtures/aggregates/NoteAggregateRoot.js';
 import UserAggregateRoot from './fixtures/aggregates/UserAggregateRoot.js';
 import UserCreated from './fixtures/events/UserCreated.js';
@@ -33,10 +33,11 @@ afterEach(() => {
 });
 
 describe('A reactor that makes a new aggregate (README: Retries and duplicates)', () => {
-    it('makes one aggregate with the ULID of the event, also when the delivery gives the event again', async () => {
+    it('makes one aggregate with the ULID of the event, also when the delivery or replay() gives the event again', async () => {
         let failing = true;
         const runs = [];
 
+        // The catch block of the README example.
         class WelcomeReactor extends EventConsumer {
             async handle(event) {
                 if (!(event instanceof UserCreated)) {
@@ -47,11 +48,13 @@ describe('A reactor that makes a new aggregate (README: Retries and duplicates)'
                     await NoteAggregateRoot.start(event.meta.eventUlid).add('Welcome').save();
                     runs.push('made');
                 } catch (error) {
-                    if (!(error instanceof ConcurrencyError)) {
+                    if (error instanceof ConcurrencyError) {
+                        runs.push('made already');
+                    } else if (error.code === 'AGGREGATE_FORGOTTEN') {
+                        runs.push('forgotten');
+                    } else {
                         throw error;
                     }
-
-                    runs.push('made already');
                 }
             }
         }
@@ -66,16 +69,52 @@ describe('A reactor that makes a new aggregate (README: Retries and duplicates)'
         }
 
         setupDurableEvents({ events, consumers: [WelcomeReactor, Gate] });
-        const user = UserAggregateRoot.start();
+        const store = `reactor-${ulid()}`;
+        const users = UserAggregateRoot.store(store);
+        const user = users.start();
 
         await expect(user.create('otar@example.com', 'hash').save()).rejects.toBeInstanceOf(ConsumerError);
 
         failing = false;
-        expect(await UserAggregateRoot.redeliver(user.ulid)).toBe(1);
+        expect(await users.redeliver(user.ulid)).toBe(1);
 
-        const [created] = await UserAggregateRoot.history(user.ulid);
+        const [created] = await users.history(user.ulid);
         expect(runs).toEqual(['made', 'made already']);
         expect((await NoteAggregateRoot.history(created.meta.eventUlid)).map((event) => event.text)).toEqual(['Welcome']);
+
+        // After forget() of the new aggregate, the event again is also done, and replay() does not stop.
+        await NoteAggregateRoot.forget(created.meta.eventUlid);
+        expect(await replay({ store, consumers: [WelcomeReactor] })).toMatchObject({ events: 1 });
+        expect(runs).toEqual(['made', 'made already', 'forgotten']);
+    });
+});
+
+describe('Consumers that you add later', () => {
+    it('do not get the events of a save() without consumers', async () => {
+        setupDurableEvents({ events });
+        const user = UserAggregateRoot.start();
+        await user.create('otar@example.com', 'hash').save();
+
+        setupDurableEvents({ events, consumers: [Projection] });
+        await user.markActive().save();
+
+        expect(seen).toEqual(['Projection UserMarkedActive@2']);
+        expect(await UserAggregateRoot.redeliver(user.ulid)).toBe(0);
+    });
+
+    it('get a batch that a try without consumers stored, at the retry of the same object', async () => {
+        const { binding } = faultyBinding({ method: 'append', error: new Error('Network connection lost.'), afterStore: true });
+        env.FLAKY_STORE = binding;
+        setupDurableEvents({ events });
+
+        const user = FlakyUserAggregateRoot.start();
+        await expect(user.create('otar@example.com', 'hash').save()).rejects.toThrow('Network connection lost.');
+
+        // The event store has the batch, but no delivery row. The retry with a token delivers the batch.
+        setupDurableEvents({ events, consumers: [Projection] });
+        await user.save();
+
+        expect(seen).toEqual(['Projection UserCreated@1']);
     });
 });
 

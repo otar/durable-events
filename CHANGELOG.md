@@ -24,7 +24,7 @@ This file lists the changes of each version. The format follows [Keep a Changelo
 
 ### Removed
 
-- **Breaking**: The support for the data of older versions. The event store makes its three tables at its first call, and it does not change the tables of an older version. An event store with the data of version 0.3 or older fails with an SQLite error.
+- **Breaking**: The support for the data of older versions. The event store makes its three tables in one transaction at its first write, and it does not change the tables of an older version. An event store with the data of version 0.3 or older fails with an SQLite error.
 - **Breaking**: The delivery without a lease for an event store that runs the code of version 0.2.
 - **Breaking**: The error for the field `static store` of version 0.1. A field with the name `store` now hides the method `store()` without an error.
 

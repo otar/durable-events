@@ -392,7 +392,7 @@ export class AggregateRoot {
 
         if (!result.stored) {
             // A retry after a lost response can find the first events of the batch stored already.
-            const storedEvents = newEvents.slice(0, result.storedCount ?? 0).map(({ event }) => event);
+            const storedEvents = newEvents.slice(0, result.storedCount).map(({ event }) => event);
 
             if (storedEvents.length > 0) {
                 this.#newEvents = this.#newEvents.slice(storedEvents.length);
