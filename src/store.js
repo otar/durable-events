@@ -42,10 +42,8 @@ function stub({ binding, name }) {
         namespace = namespace.jurisdiction(config.jurisdiction);
     }
 
-    if (config.locationHint !== undefined) {
-        // A hint applies only when the instance is made, at its first call.
-        return namespace.get(namespace.idFromName(name), { locationHint: config.locationHint });
-    }
+    // A hint applies only when the instance is made, at its first call.
+    const options = config.locationHint === undefined ? undefined : { locationHint: config.locationHint };
 
-    return namespace.getByName(name);
+    return namespace.getByName(name, options);
 }
