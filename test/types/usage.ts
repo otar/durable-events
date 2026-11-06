@@ -101,14 +101,12 @@ export async function run(id: string): Promise<void> {
     const delivered: number = await UserAggregateRoot.redeliver(id);
     const replayed = await replay({ consumers: [BatchProjection], after: 0, limit: 10 });
     const redelivered = await redeliver({ store: 'global', limit: 5 });
-    const { databaseSize, pendingDeliveries, behind }: Stats = await stats({ store: 'global' });
-    const caughtUp = await redeliver({ consumers: [ProfileProjection], limit: 10 });
-    const failedConsumer: string | null = caughtUp.errors[0]?.consumer ?? null;
-    const { rows, next } = await listBehind({ consumer: ProfileProjection, limit: 10, after: null });
-    const skipped: boolean = (await skip({ consumer: 'ProfileProjection', aggregateUlid: id, version: rows[0]?.failedVersion ?? 1 })).skipped;
+    const { databaseSize, pendingDeliveries }: Stats = await stats({ store: 'global' });
+    const { rows, next } = await listBehind({ limit: 10, after: null });
+    const skipped: boolean = (await skip({ aggregateUlid: id, version: rows[0]?.failedVersion ?? 1 })).skipped;
     const done: boolean = replayed.done;
 
-    console.log(version, unsaved, erased, delivered, replayed.lastSequence, replayed.events, done, redelivered.errors, isUlid(id), databaseSize, pendingDeliveries, behind, failedConsumer, next, skipped);
+    console.log(version, unsaved, erased, delivered, replayed.lastSequence, replayed.events, done, redelivered.errors, isUlid(id), databaseSize, pendingDeliveries, next, skipped);
 
     // @ts-expect-error a ULID is a string
     await UserAggregateRoot.load(42);

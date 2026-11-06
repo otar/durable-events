@@ -159,14 +159,11 @@ describe('Renamed events without a Vite glob', () => {
 describe('Order of the consumers', () => {
     it('follows the sorted paths of a glob, not the order of its keys', async () => {
         const order = [];
-        // A class with the label as its name: the event store keeps the name of a consumer.
-        const make = (label) => ({
-            [label]: class extends EventConsumer {
-                handle() {
-                    order.push(label);
-                }
-            },
-        })[label];
+        const make = (label) => class extends EventConsumer {
+            handle() {
+                order.push(label);
+            }
+        };
 
         // Keys in reverse order. Capital letters sort before small letters.
         const consumers = {
@@ -250,6 +247,15 @@ describe('Event store location', () => {
             expect(() => setupDurableEvents({ events: fixtureEvents, locationHint: value })).toThrow('"locationHint" must be a string');
             expect(() => setupDurableEvents({ events: fixtureEvents, jurisdiction: value })).toThrow('"jurisdiction" must be a string');
         }
+    });
+
+    it('gives USAGE for a binding that does not exist', async () => {
+        setupDurableEvents({ events: fixtureEvents, binding: 'NO_SUCH_BINDING' });
+
+        await expect(NoteAggregateRoot.load(ulid())).rejects.toMatchObject({
+            code: 'USAGE',
+            message: 'durable-events: there is no Durable Object binding NO_SUCH_BINDING. Add it to the Wrangler configuration.',
+        });
     });
 });
 

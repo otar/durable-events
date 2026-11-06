@@ -1,6 +1,6 @@
 import { waitUntil } from 'cloudflare:workers';
 import { checkFormerNames, config, defaultStoreName, eventClass, eventName } from './config.js';
-import { catchUp, checkOptions, deliver, markForgotten, redeliverAll, waitForDelivery } from './delivery.js';
+import { checkOptions, deliver, markForgotten, redeliverAggregate, waitForDelivery } from './delivery.js';
 import { ConcurrencyError, ConsumerError, DurableEventsError, mismatchError, textOf, usage } from './errors.js';
 import { NO_METADATA, addMetadata, checkPayloadSize, isMadeEvent, makeEvent, payloadOf, rebuild, schemaVersion } from './events.js';
 import { callStore } from './store.js';
@@ -99,8 +99,8 @@ export class AggregateRoot {
     }
 
     /**
-     * Delivers the events of an aggregate that not all consumers got, for example after a consumer error:
-     * the stopped delivery, then the catch-up of each consumer that is behind. Returns the number of delivered events.
+     * Delivers the stopped delivery of an aggregate, for example after a consumer error.
+     * Returns the number of delivered events.
      */
     static redeliver(aggregateUlid) {
         return AggregateRoot.#redeliver(this, aggregateUlid, null);
@@ -221,7 +221,7 @@ export class AggregateRoot {
             throw mismatchError(aggregateUlid, result.aggregateType, AggregateClass.name);
         }
 
-        // A delivery or a catch-up that runs now must not give an event to a consumer after its forget().
+        // A delivery that runs now must not give an event to a consumer after its forget().
         markForgotten(locator, aggregateUlid);
         await waitForDelivery(locator, aggregateUlid, result.activeLeases);
 
@@ -245,7 +245,7 @@ export class AggregateRoot {
     static async #redeliver(AggregateClass, aggregateUlid, name) {
         const aggregate = AggregateRoot.#make(AggregateClass, aggregateUlid, name);
 
-        return redeliverAll(aggregate.#locator(), AggregateClass.name, aggregateUlid, aggregateTypes(AggregateClass));
+        return redeliverAggregate(aggregate.#locator(), AggregateClass.name, aggregateUlid, aggregateTypes(AggregateClass));
     }
 
     get ulid() {
@@ -407,43 +407,19 @@ export class AggregateRoot {
         const events = newEvents.map(({ event }) => event);
 
         if (result.delivery) {
-            let due;
-
-            try {
-                ({ due } = await deliver({
-                    locator,
-                    aggregateType: this.constructor.name,
-                    aggregateTypes: aggregateTypes(this.constructor),
-                    aggregateUlid: this.#ulid,
-                    token: this.#token,
-                    delivered: result.delivery.delivered,
-                    events,
-                    behind: result.behind,
-                }));
-            } catch (error) {
-                // A consumer error of this delivery does not stop the catch-ups of the other consumers.
-                if (error.due?.length > 0) {
-                    waitUntil(this.#catchUp(locator, error.due));
-                }
-
-                throw error;
-            }
-
-            // The consumers that are behind for this aggregate, after their wait: their catch-up runs after
-            // the response, one consumer after the other. An error stays in the event store for the next try.
-            if (due.length > 0) {
-                waitUntil(this.#catchUp(locator, due));
-            }
+            await deliver({
+                locator,
+                aggregateType: this.constructor.name,
+                aggregateTypes: aggregateTypes(this.constructor),
+                aggregateUlid: this.#ulid,
+                token: this.#token,
+                delivered: result.delivery.delivered,
+                events,
+            });
         }
 
         // delivery: null. Another call holds the lease of this aggregate. It also delivers these events.
         return this;
-    }
-
-    async #catchUp(locator, names) {
-        for (const name of names) {
-            await catchUp(locator, this.constructor.name, this.#ulid, name, { aggregateTypes: aggregateTypes(this.constructor) }).catch(() => {});
-        }
     }
 
     #record(event, remember) {

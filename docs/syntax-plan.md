@@ -16,6 +16,13 @@
 > - The `'per-aggregate'` mode and `static defaultStore` are removed (decision 6 of section 12). The default instance is `'global'`, or the `store` of `setupDurableEvents()`. `static storeName` and `store(name)` stay.
 > - `static independent` is removed. If a consumer fails, the other consumers continue, and the failed consumer catches up later.
 > - `replay()` has filters. `rebuild()` makes the read model of one consumer again, with a pause of its live deliveries.
+>
+> Version 0.5.0 changes more decisions. This file does not describe them in the sections below:
+>
+> - `rebuild()` is removed.
+> - The `replay()` filters are removed. `replay()` has only the options `consumers`, `store`, `binding`, `after`, and `limit`.
+> - The catch-up for each consumer is removed. If a consumer fails, the delivery stops for all consumers. The next `save()` or `redeliver()` gives the events again to all consumers.
+> - The errors for `static independent` and `static defaultStore` are removed. The library ignores these fields.
 
 Status: approved. Version 0.3.0 of the library in `src/` implements this plan, with the changes of section 13. Section 12 shows the decisions, and section 13 shows what is implemented.
 
@@ -960,6 +967,13 @@ Implemented in version 0.4.0:
 - `event.meta.store`: the name of the event store instance.
 - `testEvent()`, and `fromHistory()` with events from the library. With the events of `history()`, `fromHistory()` gives the state at an earlier version.
 - The removal of the code for older versions, because the library has no users yet. This code changed older tables. It also delivered without a lease for an event store of version 0.2, and it checked the field `static store` of version 0.1.
+
+Implemented in version 0.5.0:
+
+- A failed consumer stops the delivery of the aggregate for all consumers. The next `save()`, `AggregateRoot.redeliver()`, or the cron `redeliver()` gives the events again to all consumers, from the failed event.
+- `listBehind()` lists the stopped deliveries. `skip()` skips the failed event for all consumers.
+- The removal of `rebuild()`, the `replay()` filters, and the catch-up for each consumer.
+- The removal of the errors for `static independent` and `static defaultStore`.
 
 Not implemented:
 

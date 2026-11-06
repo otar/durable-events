@@ -126,7 +126,7 @@ describe('ack()', () => {
         const aggregateUlid = await seed(name, 2, token);
 
         expect(await deliveryRows(name)).toHaveLength(1);
-        expect(await stub(name).ack(aggregateUlid, token, 2)).toEqual({ owned: true, rows: [], behind: [], due: [] });
+        expect(await stub(name).ack(aggregateUlid, token, 2)).toEqual({ owned: true, rows: [] });
         expect(await deliveryRows(name)).toEqual([]);
     });
 
@@ -150,7 +150,7 @@ describe('ack()', () => {
         const token = ulid();
         const aggregateUlid = await seed(name, 3, token);
 
-        expect(await stub(name).ack(aggregateUlid, token, 1, true)).toEqual({ owned: true, rows: [], behind: [], due: [] });
+        expect(await stub(name).ack(aggregateUlid, token, 1, true)).toEqual({ owned: true, rows: [] });
         expect(await deliveryRows(name)).toMatchObject([{ delivered: 1, lease: null }]);
 
         const other = ulid();
@@ -173,7 +173,7 @@ describe('ack()', () => {
     });
 
     it('returns no rows for an unknown instance, and makes no tables', async () => {
-        expect(await stub(newName()).ack(ulid(), ulid(), 1)).toEqual({ owned: false, rows: [], behind: [], due: [] });
+        expect(await stub(newName()).ack(ulid(), ulid(), 1)).toEqual({ owned: false, rows: [] });
     });
 });
 
@@ -184,16 +184,16 @@ describe('claim()', () => {
         const delivered = await seed(name, 1, 'done');
         await stub(name).ack(delivered, 'done', 1);
 
-        expect(await stub(name).claim(noRow, ulid())).toEqual({ claimed: false, rows: [], behind: [], due: [] });
-        expect(await stub(name).claim(delivered, ulid())).toEqual({ claimed: false, rows: [], behind: [], due: [] });
-        expect(await stub(newName()).claim(ulid(), ulid())).toEqual({ claimed: false, rows: [], behind: [], due: [] });
+        expect(await stub(name).claim(noRow, ulid())).toEqual({ claimed: false, rows: [] });
+        expect(await stub(name).claim(delivered, ulid())).toEqual({ claimed: false, rows: [] });
+        expect(await stub(newName()).claim(ulid(), ulid())).toEqual({ claimed: false, rows: [] });
     });
 
     it('does not claim an aggregate with an active lease of another token', async () => {
         const name = newName();
         const aggregateUlid = await seed(name, 2, ulid());
 
-        expect(await stub(name).claim(aggregateUlid, ulid())).toEqual({ claimed: false, busy: true, rows: [], behind: [], due: [] });
+        expect(await stub(name).claim(aggregateUlid, ulid())).toEqual({ claimed: false, busy: true, rows: [] });
     });
 
     it('claims a free lease and gives the rows after the cursor', async () => {
@@ -383,6 +383,6 @@ describe('The tables', () => {
         const tables = await runInDurableObject(stub(name), (instance, state) =>
             state.storage.sql.exec("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").toArray().map((row) => row.name));
 
-        expect(tables).toEqual(['behind', 'deliveries', 'events', 'forgotten']);
+        expect(tables).toEqual(['deliveries', 'events', 'forgotten']);
     });
 });

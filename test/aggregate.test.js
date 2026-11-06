@@ -113,8 +113,9 @@ describe('AggregateRoot', () => {
         expect(error.event.meta.type).toBe('UserCreated');
         expect(error.cause.message).toBe('Consumer failure for the test.');
 
-        // The other consumer continues. The failed consumer catches up later, thus nothing is undelivered for all.
-        expect(error.undelivered).toEqual([]);
+        // The delivery stops just before the failed event, thus both events are undelivered.
+        // The other consumer has them already, and the next delivery gives them to it again.
+        expect(error.undelivered.map((meta) => meta.version)).toEqual([1, 2]);
         expect(received.map((event) => event.meta.version)).toEqual([1, 2]);
         expect((await UserAggregateRoot.load(userUlid)).version).toBe(2);
 

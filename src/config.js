@@ -82,23 +82,10 @@ export function setupDurableEvents(options = {}) {
     const keys = Array.isArray(consumers) ? [...consumers.keys()] : Object.keys(consumers).sort();
     const consumerClasses = keys.map((key) => consumers[key]);
 
-    const names = new Map();
-
     for (const [index, Consumer] of consumerClasses.entries()) {
         if (!(Consumer?.prototype instanceof EventConsumer)) {
             throw usage(`${Consumer?.name ?? `the consumer ${keys[index]}`} must be a class that extends EventConsumer.${GLOB_HINT}`);
         }
-
-        // The event store keeps the position of a consumer that is behind by the class name.
-        if (Consumer.name === '' || Consumer.name === 'default') {
-            throw usage(`the consumer ${keys[index]} needs a class name, for example export default class UserProjection extends EventConsumer.`);
-        }
-
-        if (names.has(Consumer.name)) {
-            throw usage(`the consumers ${names.get(Consumer.name)} and ${keys[index]} have the same class name ${Consumer.name}. Each consumer needs its own name.`);
-        }
-
-        names.set(Consumer.name, keys[index]);
     }
 
     // All checks passed. Now change the configuration.

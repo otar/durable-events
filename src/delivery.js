@@ -12,7 +12,7 @@ const REPLAY_PAGE = 1000;
 const FORGET_WAIT_MS = 70_000;
 const FORGET_POLL_MS = 250;
 
-// The deliveries and catch-ups that run in this isolate: the key of the aggregate, and a set of lease tokens.
+// The deliveries that run in this isolate: the key of the aggregate, and a set of lease tokens.
 const active = new Map();
 
 // The aggregates that forget() erased in this isolate. A delivery or replay() in this isolate
@@ -21,18 +21,14 @@ const forgotten = new Set();
 
 /**
  * Gives the events of one aggregate to the consumers, in version order, while the caller holds the
- * delivery lease. All consumers that are not behind have the events up to version `delivered`. `events` are
- * the events after it that the caller has in memory. `behind` are the consumers that the delivery leaves out.
- * `loadError`: an event after `events` cannot load.
- * Returns the number of delivered events, and the consumers whose catch-up can start now.
+ * delivery lease. All consumers have the events up to version `delivered`. `events` are the events
+ * after it that the caller has in memory. `loadError`: an event after `events` cannot load.
+ * Returns the number of delivered events.
  */
-export async function deliver({ locator, aggregateType, aggregateTypes, aggregateUlid, token, delivered, events, behind, loadError = null }) {
+export async function deliver({ locator, aggregateType, aggregateTypes, aggregateUlid, token, delivered, events, loadError = null }) {
     const key = keyOf(locator, aggregateUlid);
     const isForgotten = () => forgotten.has(key);
 
-    const failures = [];
-    let left = new Set(behind ?? []);
-    let due = [];
     let count = 0;
     let batch = events.filter((event) => event.meta.version > delivered);
 
@@ -48,29 +44,13 @@ export async function deliver({ locator, aggregateType, aggregateTypes, aggregat
     try {
         while (true) {
             let version = delivered;
-            let report;
 
             if (batch.length > 0) {
-                const consumers = config.consumers.filter((consumer) => !left.has(consumer.constructor.name));
                 const failed = [];
-                await runConsumers(consumers, batch, failed, isForgotten, true);
-
-                if (failed.length > 0 && failed.length >= consumers.length) {
-                    throw stopError(batch, failures, failed);
-                }
+                await runConsumers(config.consumers, batch, failed, isForgotten, true);
 
                 if (failed.length > 0) {
-                    // Each failed consumer gets its own position: the version before its failed event.
-                    // The other consumers continue, and the failed ones catch up later.
-                    report = {
-                        behind: failed.map((failure) => ({
-                            consumer: failure.consumer,
-                            position: failure.event.meta.version - 1,
-                            error: errorOf(failure.cause),
-                        })),
-                    };
-
-                    failures.push(...failed);
+                    throw stopError(batch, failed);
                 }
 
                 version = batch.at(-1).meta.version;
@@ -81,7 +61,7 @@ export async function deliver({ locator, aggregateType, aggregateTypes, aggregat
             // before that event, thus listBehind() shows it as the failed event, and skip() skips it.
             if (loadError) {
                 if (version > delivered) {
-                    await callStore(locator, 'ack', aggregateUlid, token, version, false, ...(report ? [report] : []));
+                    await callStore(locator, 'ack', aggregateUlid, token, version, false);
                     delivered = version;
                 }
 
@@ -89,10 +69,7 @@ export async function deliver({ locator, aggregateType, aggregateTypes, aggregat
             }
 
             // After forget(), this ack() frees the lease, and the event store gives no more events.
-            const result = await callStore(locator, 'ack', aggregateUlid, token, version, false, ...(report ? [report] : []));
-
-            left = new Set(result.behind);
-            due = result.due;
+            const result = await callStore(locator, 'ack', aggregateUlid, token, version, false);
 
             // No rows: the delivery is complete. Not owned: another call has the lease now, and it delivers the rest.
             if (!result.owned || result.rows.length === 0 || isForgotten()) {
@@ -108,30 +85,24 @@ export async function deliver({ locator, aggregateType, aggregateTypes, aggregat
         // If this call also fails, the lease expires after one minute.
         const position = Math.max(delivered, error.stopAt ?? delivered);
         const report = { error: errorOf(error instanceof ConsumerError ? error.cause : error, error.consumer) };
-        const released = await callStore(locator, 'ack', aggregateUlid, token, position, true, report).catch(() => null);
-        hide(error, 'due', Array.isArray(released?.due) ? released.due : due);
+        await callStore(locator, 'ack', aggregateUlid, token, position, true, report).catch(() => {});
         throw error;
     } finally {
         removeActive(key, token);
     }
 
-    if (failures.length > 0) {
-        // Only some consumers failed. All other consumers got the events, and the failed ones catch up later.
-        // Also after forget(): the error can be the error of forget() of a consumer, the signal to call it again.
-        throw hide(new ConsumerError({ ...failures[0], failures }), 'due', due);
-    }
-
-    return { count, due };
+    return count;
 }
 
-// The error when each consumer of a round fails. Each consumer handled the events before its own failed event.
-// Thus all of them have the events before the first failed event, and the cursor moves to just before it (stopAt).
-function stopError(batch, failures, failed) {
+// The error when a consumer of the round fails. Each failed consumer has the events before its own failed event.
+// The other consumers have the whole batch. Thus all consumers have the events before the earliest failed event,
+// and the cursor moves to just before it (stopAt).
+function stopError(batch, failed) {
     const first = failed.reduce((earliest, failure) => (failure.event.meta.version < earliest.event.meta.version ? failure : earliest));
     const stopAt = first.event.meta.version - 1;
     const error = new ConsumerError({
         ...first,
-        failures: [...failures, ...failed],
+        failures: failed,
         undelivered: batch.filter((event) => event.meta.version > stopAt).map(metaOf),
     });
 
@@ -139,52 +110,12 @@ function stopError(batch, failures, failed) {
 }
 
 /**
- * For AggregateRoot.redeliver(ulid): delivers the stopped delivery of one aggregate, then catches up each
- * consumer that was behind, without the wait after a failure. Throws the first error after all of them ran.
+ * For AggregateRoot.redeliver(ulid) and redeliver(): claims the delivery lease of one aggregate and delivers
+ * its stopped delivery. Returns the number of delivered events. Returns 0 if the claim fails.
  */
-export async function redeliverAll(locator, aggregateType, aggregateUlid, aggregateTypes) {
+export async function redeliverAggregate(locator, aggregateType, aggregateUlid, aggregateTypes) {
     requireConsumers('redeliver');
 
-    const errors = [];
-    let count = 0;
-    let behind = [];
-
-    try {
-        ({ count, behind } = await redeliverShared(locator, aggregateType, aggregateUlid, aggregateTypes));
-    } catch (error) {
-        // The ULID belongs to an aggregate of another class: nothing changed, and no catch-up runs.
-        if (error.code === 'AGGREGATE_TYPE_MISMATCH') {
-            throw error;
-        }
-
-        errors.push(error);
-        behind = error.behind ?? [];
-    }
-
-    for (const consumer of config.consumers) {
-        const name = consumer.constructor.name;
-
-        if (!behind.includes(name)) {
-            continue;
-        }
-
-        try {
-            count += await catchUp(locator, aggregateType, aggregateUlid, name, { force: true, aggregateTypes });
-        } catch (error) {
-            errors.push(error);
-        }
-    }
-
-    if (errors.length > 0) {
-        throw errors[0];
-    }
-
-    return count;
-}
-
-// Claims the delivery lease of one aggregate and delivers its stopped delivery. Returns the number of
-// delivered events and the consumers that were behind before the delivery. An error has them in error.behind.
-async function redeliverShared(locator, aggregateType, aggregateUlid, aggregateTypes) {
     const token = ulid();
     const claim = await callStore(locator, 'claim', aggregateUlid, token, ...(aggregateTypes ? [aggregateTypes] : []));
 
@@ -193,117 +124,37 @@ async function redeliverShared(locator, aggregateType, aggregateUlid, aggregateT
         throw mismatchError(aggregateUlid, claim.mismatch, aggregateType);
     }
 
-    const behind = claim.behind;
-
     if (!claim.claimed) {
-        return { count: 0, behind };
+        return 0;
     }
 
+    let loaded;
+
     try {
-        let loaded;
-
-        try {
-            loaded = await loadRows(claim.rows, locator.name, aggregateType, aggregateUlid, aggregateTypes);
-        } catch (error) {
-            await callStore(locator, 'ack', aggregateUlid, token, claim.delivered, true, { error: errorOf(error) }).catch(() => {});
-            throw error;
-        }
-
-        const { count } = await deliver({
-            locator,
-            aggregateType,
-            aggregateTypes,
-            aggregateUlid,
-            token,
-            delivered: claim.delivered,
-            events: loaded.events,
-            loadError: loaded.error,
-            behind: claim.behind,
-        });
-
-        return { count, behind };
+        loaded = await loadRows(claim.rows, locator.name, aggregateType, aggregateUlid, aggregateTypes);
     } catch (error) {
-        throw hide(error, 'behind', behind);
+        await callStore(locator, 'ack', aggregateUlid, token, claim.delivered, true, { error: errorOf(error) }).catch(() => {});
+        throw error;
     }
+
+    return deliver({
+        locator,
+        aggregateType,
+        aggregateTypes,
+        aggregateUlid,
+        token,
+        delivered: claim.delivered,
+        events: loaded.events,
+        loadError: loaded.error,
+    });
 }
 
 /**
- * Gives one consumer that is behind for one aggregate the events that it did not get, in version order.
- * No other consumer runs. Without force, the wait after the last failure must be over.
- * Returns the number of delivered events. Returns 0 if another call runs the catch-up now.
- */
-export async function catchUp(locator, aggregateType, aggregateUlid, name, { force = false, aggregateTypes } = {}) {
-    const consumer = config.consumers.find((item) => item.constructor.name === name);
-
-    // A consumer that is not in setupDurableEvents() any more keeps its rows, but it gets no events.
-    if (!consumer) {
-        return 0;
-    }
-
-    const key = keyOf(locator, aggregateUlid);
-    const isForgotten = () => forgotten.has(key);
-    const token = ulid();
-    let result = await callStore(locator, 'claimBehind', aggregateUlid, name, token, force, ...(aggregateTypes ? [aggregateTypes] : []));
-
-    // The event store checks the aggregate type before the lease, thus nothing changed.
-    if (result.mismatch) {
-        throw mismatchError(aggregateUlid, result.mismatch, aggregateType);
-    }
-
-    if (!result.claimed || result.finished) {
-        return 0;
-    }
-
-    let position = result.position;
-    let count = 0;
-
-    addActive(key, token);
-
-    try {
-        while (result.rows.length > 0 && !isForgotten()) {
-            const { events, error: loadError } = await loadRows(result.rows, locator.name, aggregateType, aggregateUlid, aggregateTypes);
-            const failure = events.length > 0 ? await callConsumer(consumer, events, isForgotten) : null;
-
-            if (failure) {
-                await callStore(locator, 'ackBehind', aggregateUlid, name, token, failure.event.meta.version - 1, errorOf(failure.cause)).catch(() => {});
-                throw new ConsumerError({ consumer: name, ...failure, failures: [{ consumer: name, ...failure }] });
-            }
-
-            count += events.length;
-            position = events.at(-1)?.meta.version ?? position;
-
-            // An event that cannot load: the consumer has the events before it, and the row shows that event as failed.
-            if (loadError) {
-                await callStore(locator, 'ackBehind', aggregateUlid, name, token, position, errorOf(loadError)).catch(() => {});
-                throw loadError;
-            }
-
-            result = await callStore(locator, 'ackBehind', aggregateUlid, name, token, position);
-
-            if (!result.owned) {
-                break;
-            }
-        }
-
-        // After forget() in this isolate: this call deletes the row of the forgotten aggregate.
-        if (isForgotten()) {
-            await callStore(locator, 'ackBehind', aggregateUlid, name, token, position).catch(() => {});
-        }
-    } finally {
-        removeActive(key, token);
-    }
-
-    return count;
-}
-
-/**
- * Delivers the events that not all consumers got, for the aggregates of one event store instance: first the
- * stopped deliveries, then the catch-ups of the consumers that are behind. Use it in a cron trigger.
- * With consumers, it runs only the catch-ups of these consumers, without the wait after a failure.
+ * Delivers the stopped deliveries of one event store instance. Use it in a cron trigger.
  */
 export async function redeliver(options = {}) {
-    checkOptions('redeliver', options, ['store', 'binding', 'limit', 'consumers']);
-    const { store = config.store, binding = config.binding, limit = 100, consumers } = options;
+    checkOptions('redeliver', options, ['store', 'binding', 'limit']);
+    const { store = config.store, binding = config.binding, limit = 100 } = options;
 
     if (!Number.isInteger(limit) || limit < 1) {
         throw usage(`redeliver() needs "limit" as an integer of 1 or more, not ${textOf(limit)}.`);
@@ -311,51 +162,15 @@ export async function redeliver(options = {}) {
 
     requireConsumers('redeliver');
 
-    const names = consumers === undefined ? null : configuredNames('redeliver', consumers);
     const locator = { binding, name: store };
     const result = { aggregates: 0, events: 0, errors: [] };
 
-    if (names === null) {
-        for (const { aggregateUlid, aggregateType } of await callStore(locator, 'undelivered', limit)) {
-            try {
-                const { count } = await redeliverShared(locator, aggregateType, aggregateUlid);
-                result.events += count;
-                result.aggregates++;
-            } catch (error) {
-                result.errors.push({ aggregateUlid, consumer: null, error });
-            }
-        }
-    }
-
-    const force = names !== null;
-    const failed = new Set();
-    const due = await callStore(locator, 'dueBehind', limit, names ?? config.consumers.map((consumer) => consumer.constructor.name), force);
-
-    let started = 0;
-
-    for (const { aggregateUlid, aggregateType, consumer } of due) {
-        // Without the option consumers, a failed catch-up stops the other catch-ups of the same consumer in this
-        // call. Thus an outage of the storage of one consumer costs few writes.
-        if (failed.has(consumer)) {
-            continue;
-        }
-
-        // dueBehind() gives up to limit rows for each consumer. limit is the number of catch-ups for one call.
-        if (started >= limit) {
-            break;
-        }
-
-        started++;
-
+    for (const { aggregateUlid, aggregateType } of await callStore(locator, 'undelivered', limit)) {
         try {
-            result.events += await catchUp(locator, aggregateType, aggregateUlid, consumer, { force });
+            result.events += await redeliverAggregate(locator, aggregateType, aggregateUlid);
             result.aggregates++;
         } catch (error) {
-            result.errors.push({ aggregateUlid, consumer, error });
-
-            if (!force) {
-                failed.add(consumer);
-            }
+            result.errors.push({ aggregateUlid, error });
         }
     }
 
@@ -363,43 +178,33 @@ export async function redeliver(options = {}) {
 }
 
 /**
- * Lists the consumers that are behind, and the stopped deliveries (consumer null), without payloads.
+ * Lists the stopped deliveries, without payloads.
  */
 export async function listBehind(options = {}) {
-    checkOptions('listBehind', options, ['store', 'binding', 'consumer', 'limit', 'after']);
-    const { store = config.store, binding = config.binding, consumer, limit = 50, after } = options;
+    checkOptions('listBehind', options, ['store', 'binding', 'limit', 'after']);
+    const { store = config.store, binding = config.binding, limit = 50, after } = options;
 
     if (!Number.isInteger(limit) || limit < 1) {
         throw usage(`listBehind() needs "limit" as an integer of 1 or more, not ${textOf(limit)}.`);
     }
 
-    let cursor = null;
-
-    if (after !== undefined && after !== null) {
-        try {
-            cursor = JSON.parse(after);
-        } catch {
-            cursor = undefined;
-        }
-
-        if (!Array.isArray(cursor) || cursor.length !== 2 || !cursor.every((part) => typeof part === 'string')) {
-            throw usage('listBehind() needs "after" as the "next" value of an earlier call.');
-        }
+    // The event store lists the stopped deliveries in the order of the aggregate ULID. Thus "next" is the ULID of the last row.
+    if (after !== undefined && after !== null && !isUlid(after)) {
+        throw usage('listBehind() needs "after" as the "next" value of an earlier call.');
     }
 
-    const name = consumer === undefined ? null : consumerName('listBehind', consumer);
-    const result = await callStore({ binding, name: store }, 'listBehind', name, limit, cursor);
+    const result = await callStore({ binding, name: store }, 'listBehind', limit, after ?? null);
 
-    return { rows: result.rows, next: result.next === null ? null : JSON.stringify(result.next) };
+    return { rows: result.rows, next: result.next };
 }
 
 /**
- * Skips exactly one event: the failed event of a consumer that is behind, or, without a consumer, the failed
- * event of a stopped delivery for all consumers. The version must be the version after the position.
+ * Skips exactly one event, the failed event of a stopped delivery, for all consumers.
+ * The version must be the version after the position.
  */
 export async function skip(options = {}) {
-    checkOptions('skip', options, ['store', 'binding', 'consumer', 'aggregateUlid', 'version']);
-    const { store = config.store, binding = config.binding, consumer, aggregateUlid, version } = options;
+    checkOptions('skip', options, ['store', 'binding', 'aggregateUlid', 'version']);
+    const { store = config.store, binding = config.binding, aggregateUlid, version } = options;
 
     if (!isUlid(aggregateUlid)) {
         throw new DurableEventsError('INVALID_ULID', `durable-events: "${textOf(aggregateUlid)}" is not a valid ULID.`);
@@ -409,8 +214,7 @@ export async function skip(options = {}) {
         throw usage(`skip() needs "version" as an integer of 1 or more, not ${textOf(version)}.`);
     }
 
-    const name = consumer === undefined ? null : consumerName('skip', consumer);
-    const { next, ...result } = await callStore({ binding, name: store }, 'skip', aggregateUlid, version, name);
+    const { next, ...result } = await callStore({ binding, name: store }, 'skip', aggregateUlid, version);
 
     if (next === false) {
         throw usage(`skip() skips only the event after the position ${result.position}: version ${result.position + 1}, not ${version}.`);
@@ -494,9 +298,9 @@ export function markForgotten(locator, aggregateUlid) {
 }
 
 /**
- * Waits until the deliveries and catch-ups of the aggregate in other requests end. Thus consumer.forget()
- * runs after the last event that they give. A delivery in this isolate stops at once, thus forget() does
- * not wait for it, also if a consumer of that delivery calls forget(). leases are the active lease tokens.
+ * Waits until the delivery of the aggregate in another request ends. Thus consumer.forget() runs after
+ * the last event that it gives. A delivery in this isolate stops at once, thus forget() does not wait
+ * for it, also if a consumer of that delivery calls forget(). leases are the active lease tokens.
  */
 export async function waitForDelivery(locator, aggregateUlid, leases) {
     const key = keyOf(locator, aggregateUlid);
@@ -632,34 +436,6 @@ function requireConsumers(method) {
     if (config.consumers.length === 0) {
         throw usage(`${method}() needs consumers: without them, it would mark the events as delivered. Give the consumers to setupDurableEvents() first.`);
     }
-}
-
-// The names of configured consumers, from a list of consumer classes.
-function configuredNames(method, consumers) {
-    if (!Array.isArray(consumers) || consumers.length === 0) {
-        throw usage(`${method}() needs "consumers" as an array of consumer classes.`);
-    }
-
-    return consumers.map((Consumer) => {
-        if (!config.consumers.some((consumer) => consumer.constructor === Consumer)) {
-            throw usage(`${textOf(Consumer?.name ?? Consumer)} is not a consumer of setupDurableEvents().`);
-        }
-
-        return Consumer.name;
-    });
-}
-
-// The name of a consumer: from a consumer class, or a name, for example of a consumer that you removed.
-function consumerName(method, consumer) {
-    if (typeof consumer === 'string' && consumer !== '') {
-        return consumer;
-    }
-
-    if (consumer?.prototype instanceof EventConsumer) {
-        return consumer.name;
-    }
-
-    throw usage(`${method}() needs "consumer" as a consumer class or a consumer name.`);
 }
 
 // Rebuilds the rows up to the first row that cannot load. Returns the events before that row, and its error.

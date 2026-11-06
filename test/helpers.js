@@ -81,23 +81,6 @@ export async function deliveryRows(storeName) {
 }
 
 /**
- * Returns the rows of the table behind of an event store instance.
- */
-export async function behindRows(storeName) {
-    return runInDurableObject(env.EVENT_STORE.getByName(storeName), (instance, state) =>
-        state.storage.sql.exec('SELECT * FROM behind ORDER BY aggregate_ulid, consumer').toArray());
-}
-
-/**
- * Makes the retry time of each consumer that is behind past, as after the wait.
- */
-export async function expireRetries(storeName) {
-    await runInDurableObject(env.EVENT_STORE.getByName(storeName), (instance, state) => {
-        state.storage.sql.exec('UPDATE behind SET retry_at = 0');
-    });
-}
-
-/**
  * Runs a sync or async function and returns its error. Each library error is a DurableEventsError with a code.
  */
 export async function caught(run, code) {

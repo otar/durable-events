@@ -71,8 +71,8 @@ export class AggregateRoot {
     static forget(aggregateUlid: string): Promise<number>;
 
     /**
-     * Delivers the events of an aggregate that not all consumers got, for example after a consumer error:
-     * the stopped delivery, then the catch-up of each consumer that is behind. Returns the number of delivered events.
+     * Delivers the stopped delivery of an aggregate, for example after a consumer error.
+     * Returns the number of delivered events.
      */
     static redeliver(aggregateUlid: string): Promise<number>;
 
@@ -125,8 +125,9 @@ export interface HistoryOptions {
 
 /**
  * Base class for consumers. After save() stores new events, the library gives them to each
- * consumer: in version order for each aggregate, and at least one time. If a consumer fails, the other
- * consumers continue, and the failed consumer gets the missing events later, in a catch-up.
+ * consumer: in version order for each aggregate, and at least one time. If a consumer fails, the delivery of
+ * the aggregate stops just before the failed event. The next save() of the aggregate or redeliver() gives the
+ * events from that event again to all consumers.
  */
 export class EventConsumer {
     /** false: replay() does not run this consumer, for example a consumer that sends emails. */
@@ -176,7 +177,7 @@ export interface ReplayOptions {
 }
 
 export interface ReplayResult {
-    /** The last sequence number that replay() examined, for the next call with `after`. */
+    /** The last sequence number that replay() read, for the next call with `after`. */
     lastSequence: number;
     /** The number of events that the consumers got. */
     events: number;
@@ -191,69 +192,57 @@ export interface RedeliverOptions {
     /** The name of the event store instance. The default is the store of setupDurableEvents(). */
     store?: string;
     binding?: string;
-    /** The maximum number of stopped deliveries, and the maximum number of catch-ups. */
+    /** The maximum number of stopped deliveries. */
     limit?: number;
-    /** Only the catch-ups of these consumers, at once, without the wait after a failure. */
-    consumers?: ReadonlyArray<new () => EventConsumer>;
 }
 
 export interface RedeliverResult {
-    /** The number of deliveries and catch-ups without an error. */
+    /** The number of deliveries without an error. */
     aggregates: number;
     events: number;
-    /** consumer is null for a stopped delivery, else the consumer of the failed catch-up. */
-    errors: Array<{ aggregateUlid: string; consumer: string | null; error: unknown }>;
+    /** The error of each delivery that failed. */
+    errors: Array<{ aggregateUlid: string; error: unknown }>;
 }
 
 export interface ListBehindOptions {
     store?: string;
     binding?: string;
-    /** Only the rows of this consumer: a class, or a name. */
-    consumer?: (new () => EventConsumer) | string;
     /** The maximum number of rows. The default is 50. */
     limit?: number;
     /** The next value of the earlier call. */
     after?: string | null;
 }
 
-/** A consumer that is behind for one aggregate, or a stopped delivery (consumer null). No payload. */
+/** A stopped delivery of one aggregate. No payload. */
 export interface BehindRow {
-    consumer: string | null;
     aggregateUlid: string;
     aggregateType: string | null;
-    /** The consumer has the events up to this version. */
+    /** All consumers have the events up to this version. */
     position: number;
     /** position + 1: the event that failed. */
     failedVersion: number;
     eventUlid: string | null;
     type: string | null;
     sequence: number | null;
-    /** The number of failures at the same event. null for a stopped delivery. */
-    attempts: number | null;
-    /** The time of the next catch-up. null for a stopped delivery. */
-    retryAt: string | null;
-    since: string | null;
     failedAt: string | null;
     error: { name: string; message: string } | null;
 }
 
-/** Lists the consumers that are behind, and the stopped deliveries. */
+/** Lists the stopped deliveries, without payloads. */
 export function listBehind(options?: ListBehindOptions): Promise<{ rows: BehindRow[]; next: string | null }>;
 
 export interface SkipOptions {
     store?: string;
     binding?: string;
-    /** The consumer that is behind: a class, or a name. Without it, skip() moves the cursor of a stopped delivery. */
-    consumer?: (new () => EventConsumer) | string;
     aggregateUlid: string;
     /** The failed version: position + 1. */
     version: number;
 }
 
-/** Skips exactly one event for one consumer, or for all consumers of a stopped delivery. */
+/** Skips exactly one event, the failed event of a stopped delivery, for all consumers. */
 export function skip(options: SkipOptions): Promise<{ skipped: boolean; position: number | null; busy?: true }>;
 
-/** Delivers the events that not all consumers got, for the aggregates of one event store instance. */
+/** Delivers the stopped deliveries of one event store instance. Use it in a cron trigger. */
 export function redeliver(options?: RedeliverOptions): Promise<RedeliverResult>;
 
 export interface StatsOptions {
@@ -270,14 +259,10 @@ export interface Stats {
     /** The number of aggregates with a delivery that is not complete. This includes the deliveries that run now. */
     pendingDeliveries: number;
     /**
-     * The number of deliveries that wait without an active lease: each consumer failed, an event cannot load, or the Worker stopped.
+     * The number of deliveries that wait without an active lease: a consumer failed, an event cannot load, or the Worker stopped.
      * redeliver() takes them. A healthy instance shows 0, also when it is busy.
      */
     stoppedDeliveries: number;
-    /** The number of consumers that are behind, counted once for each aggregate. */
-    behind: number;
-    /** The time of the oldest first failure of a consumer that is behind, or null. */
-    oldestBehindSince: string | null;
 }
 
 /** Returns the values for monitoring of one event store instance. */
@@ -350,7 +335,7 @@ export class ConsumerError extends DurableEventsError {
         sequence?: number;
     });
     readonly code: 'CONSUMER_FAILED';
-    /** The class name of the consumer that stopped the delivery, or else of the first consumer that failed. */
+    /** The class name of the consumer that stopped the delivery or replay(), or of the first consumer that failed in forget(). */
     readonly consumer: string;
     readonly aggregateUlid: string | undefined;
     /** The events whose delivery is not complete, without payloads. The next save() or redeliver() delivers them. */
@@ -401,20 +386,13 @@ export interface AppendEvent {
     createdAt: string;
 }
 
-/** The consumers that are behind for an aggregate, and the ones whose catch-up can start now. */
-export interface BehindLists {
-    behind: string[];
-    due: string[];
-}
-
-/** The report of ack(): the consumers that failed in the batch, and the error of a stopped delivery. */
+/** The report of ack(): the error of a stopped delivery. */
 export interface AckReport {
-    behind?: Array<{ consumer: string; position: number; error?: { name: string; message: string } }>;
     error?: { name: string; message: string };
 }
 
 export type AppendResult =
-    | ({ stored: true; lastVersion: number; delivery?: { delivered: number } | null } & Partial<BehindLists>)
+    | { stored: true; lastVersion: number; delivery?: { delivered: number } | null }
     | { stored: false; forgotten?: true; lastVersion: number; storedCount: number };
 
 /**
@@ -444,7 +422,7 @@ export class EventStore<Env = unknown> extends DurableObject<Env> {
      * Records that the holder of the lease delivered the events up to a version.
      * Returns the next page of events to deliver. With release, the lease is free at once.
      */
-    ack(aggregateUlid: string, token: string, deliveredVersion: number, release?: boolean, report?: AckReport): BehindLists & {
+    ack(aggregateUlid: string, token: string, deliveredVersion: number, release?: boolean, report?: AckReport): {
         owned: boolean;
         rows: StoredEvent[];
     };
@@ -453,7 +431,7 @@ export class EventStore<Env = unknown> extends DurableObject<Env> {
      * Takes the delivery lease of an aggregate for redeliver(), if the aggregate has events to deliver.
      * With aggregateTypes, a stored aggregate type that is not in the list gives mismatch, and nothing changes.
      */
-    claim(aggregateUlid: string, token: string, aggregateTypes?: string[]): BehindLists & {
+    claim(aggregateUlid: string, token: string, aggregateTypes?: string[]): {
         claimed: boolean;
         busy?: true;
         mismatch?: string;
@@ -461,33 +439,11 @@ export class EventStore<Env = unknown> extends DurableObject<Env> {
         rows: StoredEvent[];
     };
 
-    /** Takes the lease of one consumer that is behind, for its catch-up. Returns the events up to the delivery cursor. */
-    claimBehind(aggregateUlid: string, consumer: string, token: string, force?: boolean, aggregateTypes?: string[]): {
-        claimed: boolean;
-        mismatch?: string;
-        finished?: true;
-        busy?: true;
-        waiting?: true;
-        retryAt?: number;
-        position?: number;
-        rows: StoredEvent[];
-    };
+    /** Returns one page of the stopped deliveries, in the order of the aggregate ULID. */
+    listBehind(limit?: number, after?: string | null): { rows: BehindRow[]; next: string | null };
 
-    /** Records the progress of a catch-up. With an error, the lease is free and the retry time moves. */
-    ackBehind(aggregateUlid: string, consumer: string, token: string, position: number, error?: { name: string; message: string }): {
-        owned: boolean;
-        finished?: true;
-        rows: StoredEvent[];
-    };
-
-    /** Returns the consumers that are behind and can start a catch-up now. */
-    dueBehind(limit: number, consumers: string[], force?: boolean): Array<{ aggregateUlid: string; aggregateType: string; consumer: string }>;
-
-    /** Returns one page of the consumers that are behind, and of the stopped deliveries. */
-    listBehind(consumer?: string | null, limit?: number, after?: [string, string] | null): { rows: BehindRow[]; next: [string, string] | null };
-
-    /** Skips one event for a consumer that is behind, or for a stopped delivery (consumer null). */
-    skip(aggregateUlid: string, version: number, consumer?: string | null): { skipped: boolean; position: number | null; busy?: true; next?: false };
+    /** Skips the failed event of a stopped delivery. */
+    skip(aggregateUlid: string, version: number): { skipped: boolean; position: number | null; busy?: true; next?: false };
 
     /** Returns the aggregates that have events to deliver and no active delivery. The oldest first. */
     undelivered(limit?: number): Array<{ aggregateUlid: string; aggregateType: string }>;
@@ -500,13 +456,13 @@ export class EventStore<Env = unknown> extends DurableObject<Env> {
 
     /**
      * Erases the payloads and the metadata of all events of an aggregate. The versions stay.
-     * activeLeases are the tokens of the delivery and the catch-ups that run now. They stop at their next report.
+     * activeLeases has the token of the delivery that runs now. The delivery stops at its next report.
      */
     forget(aggregateUlid: string, aggregateTypes?: string[]):
         | { forgotten: true; events: number; activeLeases: string[] }
         | { forgotten: false; aggregateType: string };
 
-    /** Returns the tokens of the delivery and of the catch-ups that run now for a forgotten aggregate. */
+    /** Returns the token of the delivery that runs now for a forgotten aggregate. */
     activeLeases(aggregateUlid: string): string[];
 
     /** Returns the size of the database in bytes, the last sequence number, and the aggregates with events to deliver. */
