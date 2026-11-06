@@ -177,7 +177,7 @@ export interface ReplayOptions {
 }
 
 export interface ReplayResult {
-    /** The last sequence number that replay() examined, for the next call with `after`. */
+    /** The last sequence number that replay() read, for the next call with `after`. */
     lastSequence: number;
     /** The number of events that the consumers got. */
     events: number;
