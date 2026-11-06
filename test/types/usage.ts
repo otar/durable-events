@@ -8,7 +8,6 @@ import {
     isUlid,
     redeliver,
     listBehind,
-    rebuild,
     replay,
     setupDurableEvents,
     skip,
@@ -101,24 +100,15 @@ export async function run(id: string): Promise<void> {
     const erased: number = await UserAggregateRoot.forget(id);
     const delivered: number = await UserAggregateRoot.redeliver(id);
     const replayed = await replay({ consumers: [BatchProjection], after: 0, limit: 10 });
-    const filtered = await replay({
-        types: [UserRegistered],
-        aggregateUlid: id,
-        until: 100,
-        createdFrom: new Date('2026-11-01T00:00:00Z'),
-        createdBefore: '2026-11-02T00:00:00Z',
-    });
     const redelivered = await redeliver({ store: 'global', limit: 5 });
     const { databaseSize, pendingDeliveries, behind }: Stats = await stats({ store: 'global' });
     const caughtUp = await redeliver({ consumers: [ProfileProjection], limit: 10 });
     const failedConsumer: string | null = caughtUp.errors[0]?.consumer ?? null;
     const { rows, next } = await listBehind({ consumer: ProfileProjection, limit: 10, after: null });
     const skipped: boolean = (await skip({ consumer: 'ProfileProjection', aggregateUlid: id, version: rows[0]?.failedVersion ?? 1 })).skipped;
-    const rebuilt = await rebuild({ consumer: ProfileProjection, start: true, reset: false, limit: 500 });
-    const rebuildDone: boolean = rebuilt.done;
-    const done: boolean = filtered.done;
+    const done: boolean = replayed.done;
 
-    console.log(version, unsaved, erased, delivered, replayed.lastSequence, replayed.events, done, redelivered.errors, isUlid(id), databaseSize, pendingDeliveries, behind, failedConsumer, next, skipped, rebuildDone);
+    console.log(version, unsaved, erased, delivered, replayed.lastSequence, replayed.events, done, redelivered.errors, isUlid(id), databaseSize, pendingDeliveries, behind, failedConsumer, next, skipped);
 
     // @ts-expect-error a ULID is a string
     await UserAggregateRoot.load(42);

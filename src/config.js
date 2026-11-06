@@ -1,5 +1,5 @@
 import { EventConsumer } from './event-consumer.js';
-import { DurableEventsError } from './errors.js';
+import { DurableEventsError, usage } from './errors.js';
 import { ownList } from './events.js';
 
 export const config = {
@@ -96,11 +96,6 @@ export function setupDurableEvents(options = {}) {
 
         if (names.has(Consumer.name)) {
             throw usage(`the consumers ${names.get(Consumer.name)} and ${keys[index]} have the same class name ${Consumer.name}. Each consumer needs its own name.`);
-        }
-
-        if (Consumer.independent !== undefined) {
-            throw usage(`${Consumer.name} has static independent, but the library does not have this field any more. `
-                + 'Remove it: if a consumer fails, the other consumers continue, and the failed consumer catches up later.');
         }
 
         names.set(Consumer.name, keys[index]);
@@ -273,8 +268,4 @@ export function checkFormerNames(someClass) {
     }
 
     return formerNames;
-}
-
-function usage(message) {
-    return new DurableEventsError('USAGE', `durable-events: ${message}`);
 }

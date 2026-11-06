@@ -1,10 +1,10 @@
 import { runInDurableObject } from 'cloudflare:test';
 import { env } from 'cloudflare:workers';
 import { beforeEach, describe, expect, it } from 'vitest';
-import { AggregateRoot, DurableEventsError, EventConsumer, redeliver, replay, setupDurableEvents, ulid } from '../src/index.js';
+import { AggregateRoot, EventConsumer, redeliver, replay, setupDurableEvents, ulid } from '../src/index.js';
 import NoteAggregateRoot from './fixtures/aggregates/NoteAggregateRoot.js';
 import UserAggregateRoot from './fixtures/aggregates/UserAggregateRoot.js';
-import { expireLeases } from './helpers.js';
+import { caught, expireLeases } from './helpers.js';
 
 const events = import.meta.glob('./fixtures/events/*.js', { eager: true, import: 'default' });
 const stub = (name) => env.EVENT_STORE.getByName(name);
@@ -41,22 +41,6 @@ beforeEach(() => {
     failing = false;
     setupDurableEvents({ events, consumers: [Recorder] });
 });
-
-// Runs a sync or async function and returns its error. Each library error is a DurableEventsError with a code.
-async function caught(run, code) {
-    let error;
-
-    try {
-        await run();
-    } catch (caughtError) {
-        error = caughtError;
-    }
-
-    expect(error).toBeInstanceOf(DurableEventsError);
-    expect(error.code).toBe(code);
-
-    return error;
-}
 
 async function storedRows(name, aggregateUlid) {
     return runInDurableObject(stub(name), (instance, state) =>

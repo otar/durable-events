@@ -3,7 +3,7 @@ import { env } from 'cloudflare:workers';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { setupDurableEvents, ulid } from '../src/index.js';
 import UserAggregateRoot from './fixtures/aggregates/UserAggregateRoot.js';
-import { deliveryRows, expireLeases, storedEvent } from './helpers.js';
+import { deliveryRows, expireLeases, settle, storedEvent } from './helpers.js';
 
 const events = import.meta.glob('./fixtures/events/*.js', { eager: true, import: 'default' });
 
@@ -21,9 +21,6 @@ async function seed(name, count, token) {
 
     return aggregateUlid;
 }
-
-// An RPC promise that rejects is reported as unhandled, unless an async function awaits it.
-const settle = async (call) => await call();
 
 const versions = (rows) => rows.map((row) => row.version);
 
@@ -302,7 +299,7 @@ describe('readAll()', () => {
 
         // A limit that equals the number of rows is complete.
         expect((await stub(name).readAll(0, 3)).complete).toBe(true);
-        expect(await stub(name).readAll(second.rows[0].sequence, 2)).toEqual({ rows: [], complete: true, scannedTo: second.rows[0].sequence, rebuilding: [] });
+        expect(await stub(name).readAll(second.rows[0].sequence, 2)).toEqual({ rows: [], complete: true });
     });
 
     it('does not return the events of forgotten aggregates', async () => {
@@ -318,7 +315,7 @@ describe('readAll()', () => {
 
     it('rejects a limit that is not valid, and returns an empty page for an unknown instance', async () => {
         await expect(settle(() => stub(newName()).readAll(0, 0))).rejects.toThrow(TypeError);
-        expect(await stub(newName()).readAll(0, 10)).toEqual({ rows: [], complete: true, scannedTo: 0, rebuilding: [] });
+        expect(await stub(newName()).readAll(0, 10)).toEqual({ rows: [], complete: true });
     });
 });
 
@@ -375,5 +372,17 @@ describe('stats()', () => {
         await stub(name).forget(third);
         await expireLeases(name);
         expect(await stub(name).stats()).toMatchObject({ pendingDeliveries: 3, stoppedDeliveries: 2 });
+    });
+});
+
+describe('The tables', () => {
+    it('are made in one transaction at the first write', async () => {
+        const name = newName();
+        await seed(name, 1);
+
+        const tables = await runInDurableObject(stub(name), (instance, state) =>
+            state.storage.sql.exec("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").toArray().map((row) => row.name));
+
+        expect(tables).toEqual(['behind', 'deliveries', 'events', 'forgotten']);
     });
 });

@@ -122,6 +122,20 @@ export function textOf(value) {
     }
 }
 
+/**
+ * Returns an error with the code USAGE: an error in the code, in the configuration, or in the stored data.
+ */
+export function usage(message, options) {
+    return new DurableEventsError('USAGE', `durable-events: ${message}`, options);
+}
+
+/**
+ * Returns the error for a ULID that belongs to an aggregate of another class.
+ */
+export function mismatchError(aggregateUlid, storedType, aggregateType) {
+    return new DurableEventsError('AGGREGATE_TYPE_MISMATCH', `durable-events: ${aggregateUlid} belongs to ${storedType}, not to ${aggregateType}.`);
+}
+
 // The name and the message of an Error can also be other values than strings.
 function causeText(cause) {
     return cause instanceof Error ? `${textOf(cause.name)}: ${textOf(cause.message)}` : textOf(cause);
@@ -147,6 +161,9 @@ function stackOf(cause) {
     }
 }
 
-function hide(target, key, value) {
+/**
+ * Adds a property that loggers do not copy: they copy only the enumerable properties.
+ */
+export function hide(target, key, value) {
     return Object.defineProperty(target, key, { value, writable: true, configurable: true, enumerable: false });
 }

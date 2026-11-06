@@ -1,7 +1,7 @@
 import { waitUntil } from 'cloudflare:workers';
 import { checkFormerNames, config, defaultStoreName, eventClass, eventName } from './config.js';
 import { catchUp, checkOptions, deliver, markForgotten, redeliverAll, waitForDelivery } from './delivery.js';
-import { ConcurrencyError, ConsumerError, DurableEventsError, textOf } from './errors.js';
+import { ConcurrencyError, ConsumerError, DurableEventsError, mismatchError, textOf, usage } from './errors.js';
 import { NO_METADATA, addMetadata, checkPayloadSize, isMadeEvent, makeEvent, payloadOf, rebuild, schemaVersion } from './events.js';
 import { callStore } from './store.js';
 import { isUlid, ulid } from './ulid.js';
@@ -198,10 +198,7 @@ export class AggregateRoot {
 
             for (const row of page.rows) {
                 if (row.aggregate_type !== AggregateClass.name && !formerNames.includes(row.aggregate_type)) {
-                    throw new DurableEventsError(
-                        'AGGREGATE_TYPE_MISMATCH',
-                        `durable-events: ${aggregateUlid} belongs to ${row.aggregate_type}, not to ${AggregateClass.name}.`,
-                    );
+                    throw mismatchError(aggregateUlid, row.aggregate_type, AggregateClass.name);
                 }
 
                 // The event store sends each version one time, in order. A gap means lost rows.
@@ -221,10 +218,7 @@ export class AggregateRoot {
         const result = await callStore(locator, 'forget', aggregateUlid, aggregateTypes(AggregateClass));
 
         if (!result.forgotten) {
-            throw new DurableEventsError(
-                'AGGREGATE_TYPE_MISMATCH',
-                `durable-events: ${aggregateUlid} belongs to ${result.aggregateType}, not to ${AggregateClass.name}.`,
-            );
+            throw mismatchError(aggregateUlid, result.aggregateType, AggregateClass.name);
         }
 
         // A delivery or a catch-up that runs now must not give an event to a consumer after its forget().
@@ -565,12 +559,6 @@ function checkClass(AggregateClass) {
         throw usage('an aggregate class needs a name, because the name is the aggregate type in the event store. '
             + 'Write, for example, export default class UserAggregateRoot extends AggregateRoot.');
     }
-
-    // The 'per-aggregate' mode is removed. A class with the field must not read the default instance without an error.
-    if (AggregateClass.defaultStore !== undefined) {
-        throw usage(`${AggregateClass.name} has static defaultStore, but the library does not have this field any more. `
-            + "Remove it. For 'global', nothing else changes. For 'per-aggregate', set static storeName = null and use store(ulid).");
-    }
 }
 
 // The stored aggregate types that belong to a class: its name and its former names.
@@ -580,8 +568,4 @@ function aggregateTypes(AggregateClass) {
 
 function forgotten(aggregateType, aggregateUlid) {
     return new DurableEventsError('AGGREGATE_FORGOTTEN', `durable-events: ${aggregateType} ${aggregateUlid} is forgotten.`);
-}
-
-function usage(message, options) {
-    return new DurableEventsError('USAGE', `durable-events: ${message}`, options);
 }

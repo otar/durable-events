@@ -1,6 +1,6 @@
 import { env } from 'cloudflare:workers';
 import { config } from './config.js';
-import { DurableEventsError } from './errors.js';
+import { usage } from './errors.js';
 
 // The number of tries for one call to the event store, and the wait before the second try.
 const ATTEMPTS = 3;
@@ -35,20 +35,15 @@ function stub({ binding, name }) {
     let namespace = env[binding];
 
     if (!namespace) {
-        throw new DurableEventsError(
-            'USAGE',
-            `durable-events: there is no Durable Object binding ${binding}. Add it to the Wrangler configuration.`,
-        );
+        throw usage(`there is no Durable Object binding ${binding}. Add it to the Wrangler configuration.`);
     }
 
     if (config.jurisdiction !== undefined) {
         namespace = namespace.jurisdiction(config.jurisdiction);
     }
 
-    if (config.locationHint !== undefined) {
-        // A hint applies only when the instance is made, at its first call.
-        return namespace.get(namespace.idFromName(name), { locationHint: config.locationHint });
-    }
+    // A hint applies only when the instance is made, at its first call.
+    const options = config.locationHint === undefined ? undefined : { locationHint: config.locationHint };
 
-    return namespace.getByName(name);
+    return namespace.getByName(name, options);
 }

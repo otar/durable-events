@@ -185,19 +185,11 @@ describe('Order of the consumers', () => {
 describe('Event store location', () => {
     // A namespace that records its calls, and forwards them to the real event store.
     function fakeNamespace() {
-        const calls = { idFromName: [], get: [], getByName: [] };
+        const calls = { getByName: [] };
 
         const namespace = {
-            idFromName(name) {
-                calls.idFromName.push(name);
-                return env.EVENT_STORE.idFromName(name);
-            },
-            get(id, options) {
-                calls.get.push(options);
-                return env.EVENT_STORE.get(id);
-            },
-            getByName(name) {
-                calls.getByName.push(name);
+            getByName(name, options) {
+                calls.getByName.push([name, options]);
                 return env.EVENT_STORE.getByName(name);
             },
         };
@@ -205,7 +197,7 @@ describe('Event store location', () => {
         return { namespace, calls };
     }
 
-    it('gives the locationHint to get() with the id of the name', async () => {
+    it('gives the locationHint to getByName()', async () => {
         const { namespace, calls } = fakeNamespace();
         env.FAKE = namespace;
         setupDurableEvents({ events: fixtureEvents, binding: 'FAKE', locationHint: 'weur' });
@@ -213,9 +205,7 @@ describe('Event store location', () => {
         const note = NoteAggregateRoot.start();
         await note.add('Text').save();
 
-        expect(calls.idFromName).toContain('global');
-        expect(calls.get).toContainEqual({ locationHint: 'weur' });
-        expect(calls.getByName).toEqual([]);
+        expect(calls.getByName).toContainEqual(['global', { locationHint: 'weur' }]);
         expect((await NoteAggregateRoot.load(note.ulid)).notes).toEqual(['Text']);
     });
 
@@ -227,9 +217,7 @@ describe('Event store location', () => {
         const note = NoteAggregateRoot.start();
         await note.add('Text').save();
 
-        expect(calls.getByName).toContain('global');
-        expect(calls.get).toEqual([]);
-        expect(calls.idFromName).toEqual([]);
+        expect(calls.getByName).toContainEqual(['global', undefined]);
     });
 
     it('uses the namespace that jurisdiction() returns', async () => {
@@ -254,7 +242,7 @@ describe('Event store location', () => {
 
         expect(jurisdictions).toContain('eu');
         expect(new Set(jurisdictions)).toEqual(new Set(['eu']));
-        expect(calls.getByName).toContain('global');
+        expect(calls.getByName).toContainEqual(['global', undefined]);
     });
 
     it('rejects a locationHint or a jurisdiction that is not a string that is not empty', () => {

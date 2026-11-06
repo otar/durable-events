@@ -1,8 +1,9 @@
 import { beforeEach, describe, expect, it } from 'vitest';
-import { ConsumerError, DurableEventsError, EventConsumer, redeliver, replay, setupDurableEvents, stats, testEvent, ulid } from '../src/index.js';
+import { ConsumerError, EventConsumer, redeliver, replay, setupDurableEvents, stats, testEvent, ulid } from '../src/index.js';
 import UserAggregateRoot from './fixtures/aggregates/UserAggregateRoot.js';
 import UserCreated from './fixtures/events/UserCreated.js';
 import UserMarkedActive from './fixtures/events/UserMarkedActive.js';
+import { caught } from './helpers.js';
 
 const events = import.meta.glob('./fixtures/events/*.js', { eager: true, import: 'default' });
 
@@ -15,22 +16,6 @@ class FailingProjection extends EventConsumer {
 beforeEach(() => {
     setupDurableEvents({ events });
 });
-
-// Runs a sync or async function and returns its error. Each library error is a DurableEventsError with a code.
-async function caught(run, code) {
-    let error;
-
-    try {
-        await run();
-    } catch (caughtError) {
-        error = caughtError;
-    }
-
-    expect(error).toBeInstanceOf(DurableEventsError);
-    expect(error.code).toBe(code);
-
-    return error;
-}
 
 describe('ConsumerError', () => {
     it('names the cause in the message, and toJSON() has the stack, the aggregate type, and the store', async () => {
@@ -123,8 +108,6 @@ describe('error messages for values that are not valid', () => {
 
         await caught(() => replay({ limit: bad }), 'USAGE');
         await caught(() => replay({ after: Object.create(null) }), 'USAGE');
-        await caught(() => replay({ createdFrom: bad }), 'USAGE');
-        await caught(() => replay({ createdBefore: Object.create(null) }), 'USAGE');
         await caught(() => redeliver({ limit: bad }), 'USAGE');
         await caught(() => UserAggregateRoot.history(ulid(), { after: bad }), 'USAGE');
         await caught(() => UserAggregateRoot.load(bad), 'INVALID_ULID');

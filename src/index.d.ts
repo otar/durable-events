@@ -7,7 +7,7 @@ export interface EventMeta {
     readonly type: string;
     readonly aggregateType: string;
     readonly aggregateUlid: string;
-    /** The name of the event store instance: 'global', the name of store() or storeName, or the ULID for 'per-aggregate'. */
+    /** The name of the event store instance: 'global', or the name of store() or storeName. */
     readonly store: string;
     /** The version of the aggregate after this event. The first event has version 1. */
     readonly version: number;
@@ -142,16 +142,9 @@ export class EventConsumer {
     handleAll?(events: readonly Recorded[]): void | Promise<void>;
 
     /**
-     * forget() of an aggregate calls this method. Erase the data of the aggregate here. aggregateType is the
-     * class name. In a call from rebuild(), it is the stored aggregate type, which can be a former name.
+     * forget() of an aggregate calls this method. Erase the data of the aggregate here. aggregateType is the class name.
      */
     forget(aggregateUlid: string, aggregateType: string): void | Promise<void>;
-
-    /**
-     * Optional. rebuild() with reset: true calls it one time, before the first event.
-     * Erase the data of this consumer for the event store instance of scope.store.
-     */
-    reset?(scope: { store: string }): void | Promise<void>;
 }
 
 export interface SetupDurableEventsOptions {
@@ -161,7 +154,7 @@ export interface SetupDurableEventsOptions {
     consumers?: Record<string, unknown> | ReadonlyArray<new () => EventConsumer>;
     /** Name of the Durable Object binding of the event store. */
     binding?: string;
-    /** The default event store instance: of the aggregate classes without storeName, of replay(), redeliver(), rebuild(), listBehind(), skip() and stats(). The default is 'global'. */
+    /** The default event store instance: of the aggregate classes without storeName, of replay(), redeliver(), listBehind(), skip() and stats(). The default is 'global'. */
     store?: string;
     locationHint?: string;
     jurisdiction?: string;
@@ -178,18 +171,8 @@ export interface ReplayOptions {
     binding?: string;
     /** Start after this sequence number. */
     after?: number;
-    /** The last sequence number, included. */
-    until?: number;
     /** The maximum number of events. */
     limit?: number;
-    /** Only the events of these classes. Each class also matches its former names. */
-    types?: ReadonlyArray<abstract new (...args: never[]) => object>;
-    /** Only the events of this aggregate. */
-    aggregateUlid?: string;
-    /** Only the events with createdAt at or after this time. createdAt is the time of recordThat(). */
-    createdFrom?: Date | string;
-    /** Only the events with createdAt before this time. */
-    createdBefore?: Date | string;
 }
 
 export interface ReplayResult {
@@ -270,36 +253,6 @@ export interface SkipOptions {
 /** Skips exactly one event for one consumer, or for all consumers of a stopped delivery. */
 export function skip(options: SkipOptions): Promise<{ skipped: boolean; position: number | null; busy?: true }>;
 
-export interface RebuildOptions {
-    /** A consumer class of setupDurableEvents(). */
-    consumer: new () => EventConsumer;
-    /** true: start the rebuild. The live deliveries of this instance leave the consumer out from now on. */
-    start?: boolean;
-    /** true: call reset() of the consumer before the first event. Only together with start: true. */
-    reset?: boolean;
-    /** The sequence of the failed event (ConsumerError.sequence): skip this event and continue. */
-    skip?: number;
-    /** The maximum number of events for this call. The default is 500. */
-    limit?: number;
-    store?: string;
-    binding?: string;
-}
-
-export interface RebuildResult {
-    /** true: the rebuild is complete, and the consumer gets live events again. */
-    done: boolean;
-    events: number;
-    /** The sequence number of the last event that the consumer got. */
-    lastSequence: number;
-    /** The wait after the start is not over. */
-    waiting?: true;
-    /** Another call runs the rebuild now. */
-    busy?: true;
-}
-
-/** Makes the read model of one consumer again, while its live deliveries wait. Call it again until done is true. */
-export function rebuild(options: RebuildOptions): Promise<RebuildResult>;
-
 /** Delivers the events that not all consumers got, for the aggregates of one event store instance. */
 export function redeliver(options?: RedeliverOptions): Promise<RedeliverResult>;
 
@@ -325,8 +278,6 @@ export interface Stats {
     behind: number;
     /** The time of the oldest first failure of a consumer that is behind, or null. */
     oldestBehindSince: string | null;
-    /** The consumers that a rebuild pauses. */
-    rebuilding: string[];
 }
 
 /** Returns the values for monitoring of one event store instance. */
@@ -404,9 +355,9 @@ export class ConsumerError extends DurableEventsError {
     readonly aggregateUlid: string | undefined;
     /** The events whose delivery is not complete, without payloads. The next save() or redeliver() delivers them. */
     undelivered: EventSummary[];
-    /** For replay(): all consumers have the events up to this sequence number. For rebuild(): the committed position. */
+    /** For replay(): all consumers have the events up to this sequence number. */
     resumeAfter?: number;
-    /** For replay() and rebuild(): the sequence number of the failed event. rebuild({ skip }) accepts it. */
+    /** For replay(): the sequence number of the failed event. */
     sequence?: number;
     /** The event that failed. Not enumerable, because it has the payload. */
     event: Recorded | null;
@@ -448,15 +399,6 @@ export interface AppendEvent {
     /** JSON text of meta.custom, or null if there is none. */
     metadata: string | null;
     createdAt: string;
-}
-
-/** The filter of readAll(). types has the stored event names. The times are toISOString() strings. */
-export interface ReadAllFilter {
-    types?: string[];
-    aggregateUlid?: string;
-    until?: number;
-    createdFrom?: string;
-    createdBefore?: string;
 }
 
 /** The consumers that are behind for an aggregate, and the ones whose catch-up can start now. */
@@ -547,61 +489,13 @@ export class EventStore<Env = unknown> extends DurableObject<Env> {
     /** Skips one event for a consumer that is behind, or for a stopped delivery (consumer null). */
     skip(aggregateUlid: string, version: number, consumer?: string | null): { skipped: boolean; position: number | null; busy?: true; next?: false };
 
-    /** Starts the rebuild of a consumer: the live deliveries leave it out from now on. */
-    startRebuild(consumer: string, reset?: boolean): { started: boolean; phase: 'pausing' | 'running'; position: number; readyAt?: number };
-
-    /** Takes the lease of a rebuild. Returns the next page in phase 'running'. */
-    rebuildClaim(consumer: string, token: string, limit?: number): {
-        claimed: boolean;
-        missing?: true;
-        busy?: true;
-        waiting?: true;
-        readyAt?: number;
-        phase?: 'pausing' | 'running';
-        reset?: boolean;
-        finished?: true;
-        position?: number;
-        rows: StoredEventWithSequence[];
-        /** The aggregates for which the caller must call forget() of the consumer again. */
-        pendingForget?: Array<{ aggregateUlid: string; aggregateType: string }>;
-    };
-
-    /** Records the progress of a rebuild after the consumer handled a page, and returns the next page. */
-    rebuildAck(consumer: string, token: string, report: {
-        position: number;
-        /** The aggregates of the page. */
-        ulids?: string[];
-        /** The aggregates of pendingForget for which the caller called forget() again. */
-        forgotDone?: string[];
-        failure?: { sequence: number; error: { name: string; message: string } };
-        release?: boolean;
-        limit?: number;
-    }): {
-        owned: boolean;
-        /** There is no rebuild of this consumer, for example after a retry of the last report. */
-        missing?: true;
-        finished?: true;
-        position?: number;
-        rows: StoredEventWithSequence[];
-        pendingForget: Array<{ aggregateUlid: string; aggregateType: string }>;
-    };
-
-    /** Skips the failed event of a rebuild. */
-    rebuildSkip(consumer: string, sequence: number): { skipped: boolean; failedSequence?: number | null };
-
     /** Returns the aggregates that have events to deliver and no active delivery. The oldest first. */
     undelivered(limit?: number): Array<{ aggregateUlid: string; aggregateType: string }>;
 
-    /**
-     * Returns one page of all events of this instance after a sequence number, in the order of storage.
-     * With a filter, the next call starts after scannedTo.
-     */
-    readAll(afterSequence?: number, limit?: number, filter?: ReadAllFilter): {
+    /** Returns one page of all events of this instance after a sequence number, in the order of storage. */
+    readAll(afterSequence?: number, limit?: number): {
         rows: StoredEventWithSequence[];
         complete: boolean;
-        scannedTo: number;
-        /** The consumers that a rebuild pauses. */
-        rebuilding: string[];
     };
 
     /**

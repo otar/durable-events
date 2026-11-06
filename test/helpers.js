@@ -1,6 +1,7 @@
 import { runInDurableObject } from 'cloudflare:test';
 import { env } from 'cloudflare:workers';
-import { ulid } from '../src/index.js';
+import { expect } from 'vitest';
+import { DurableEventsError, ulid } from '../src/index.js';
 
 /**
  * A binding in front of EVENT_STORE that injects errors into one method. Like a real stub,
@@ -97,10 +98,33 @@ export async function expireRetries(storeName) {
 }
 
 /**
- * Makes the wait of each rebuild of an event store instance past, as 65 seconds later.
+ * Runs a sync or async function and returns its error. Each library error is a DurableEventsError with a code.
  */
-export async function expirePauses(storeName) {
-    await runInDurableObject(env.EVENT_STORE.getByName(storeName), (instance, state) => {
-        state.storage.sql.exec('UPDATE rebuilds SET started_at = 0');
-    });
+export async function caught(run, code) {
+    let error;
+
+    try {
+        await run();
+    } catch (caughtError) {
+        error = caughtError;
+    }
+
+    expect(error).toBeInstanceOf(DurableEventsError);
+    expect(error.code).toBe(code);
+
+    return error;
+}
+
+/**
+ * Returns what a consumer got, as 'Consumer Type@version'.
+ */
+export function entry(consumer, event) {
+    return `${consumer.constructor.name} ${event.meta.type}@${event.meta.version}`;
+}
+
+/**
+ * Returns a native promise for an RPC call. Without it, a rejected RPC call is also an unhandled rejection.
+ */
+export async function settle(call) {
+    return await call();
 }
