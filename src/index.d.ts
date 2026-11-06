@@ -171,18 +171,8 @@ export interface ReplayOptions {
     binding?: string;
     /** Start after this sequence number. */
     after?: number;
-    /** The last sequence number, included. */
-    until?: number;
     /** The maximum number of events. */
     limit?: number;
-    /** Only the events of these classes. Each class also matches its former names. */
-    types?: ReadonlyArray<abstract new (...args: never[]) => object>;
-    /** Only the events of this aggregate. */
-    aggregateUlid?: string;
-    /** Only the events with createdAt at or after this time. createdAt is the time of recordThat(). */
-    createdFrom?: Date | string;
-    /** Only the events with createdAt before this time. */
-    createdBefore?: Date | string;
 }
 
 export interface ReplayResult {
@@ -411,15 +401,6 @@ export interface AppendEvent {
     createdAt: string;
 }
 
-/** The filter of readAll(). types has the stored event names. The times are toISOString() strings. */
-export interface ReadAllFilter {
-    types?: string[];
-    aggregateUlid?: string;
-    until?: number;
-    createdFrom?: string;
-    createdBefore?: string;
-}
-
 /** The consumers that are behind for an aggregate, and the ones whose catch-up can start now. */
 export interface BehindLists {
     behind: string[];
@@ -511,14 +492,10 @@ export class EventStore<Env = unknown> extends DurableObject<Env> {
     /** Returns the aggregates that have events to deliver and no active delivery. The oldest first. */
     undelivered(limit?: number): Array<{ aggregateUlid: string; aggregateType: string }>;
 
-    /**
-     * Returns one page of all events of this instance after a sequence number, in the order of storage.
-     * With a filter, the next call starts after scannedTo.
-     */
-    readAll(afterSequence?: number, limit?: number, filter?: ReadAllFilter): {
+    /** Returns one page of all events of this instance after a sequence number, in the order of storage. */
+    readAll(afterSequence?: number, limit?: number): {
         rows: StoredEventWithSequence[];
         complete: boolean;
-        scannedTo: number;
     };
 
     /**

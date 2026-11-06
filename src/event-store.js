@@ -68,10 +68,6 @@ const LEASE_MS = 60_000;
 // The maximum number of events in one page of a delivery. handleAll() gets one page in one call.
 const DELIVERY_PAGE = 100;
 
-// A filter on types or on time has no index. Thus one readAll() call examines at most this number of
-// sequences, also when few rows match.
-const SCAN_WINDOW = 10_000;
-
 // The wait before the next catch-up of a consumer after a failure: 1 minute, doubled each time, up to 1 hour.
 const RETRY_MS = 60_000;
 const MAX_RETRY_MS = 3_600_000;
@@ -681,31 +677,22 @@ export class EventStore extends DurableObject {
     /**
      * Returns one page of all events of this instance after a sequence number, in the order of storage.
      * The events of forgotten aggregates are not in the result. If complete is false, ask for the next page.
-     *
-     * With a filter, the page has only the matching rows. The next call starts after scannedTo, the last
-     * sequence that this call examined. complete is true when no sequence up to the end is left to examine.
      */
-    readAll(afterSequence = 0, limit = 1000, filter = undefined) {
+    readAll(afterSequence = 0, limit = 1000) {
         checkLimit(limit);
 
         if (!this.#tables(false)) {
-            return { rows: [], complete: true, scannedTo: afterSequence };
+            return { rows: [], complete: true };
         }
 
-        if (filter === undefined) {
-            const result = page(this.ctx.storage.sql.exec(
-                `SELECT sequence, aggregate_ulid, ${COLUMNS} FROM events e
-                WHERE sequence > ? AND NOT EXISTS (SELECT 1 FROM forgotten f WHERE f.aggregate_ulid = e.aggregate_ulid)
-                ORDER BY sequence
-                LIMIT ?`,
-                afterSequence,
-                limit + 1,
-            ), limit);
-
-            return { ...result, scannedTo: result.rows.at(-1)?.sequence ?? afterSequence };
-        }
-
-        return this.#readFiltered(afterSequence, limit, checkFilter(filter));
+        return page(this.ctx.storage.sql.exec(
+            `SELECT sequence, aggregate_ulid, ${COLUMNS} FROM events e
+            WHERE sequence > ? AND NOT EXISTS (SELECT 1 FROM forgotten f WHERE f.aggregate_ulid = e.aggregate_ulid)
+            ORDER BY sequence
+            LIMIT ?`,
+            afterSequence,
+            limit + 1,
+        ), limit);
     }
 
     /**
@@ -961,61 +948,6 @@ export class EventStore extends DurableObject {
         ), DELIVERY_PAGE).rows;
     }
 
-    #readFiltered(afterSequence, limit, filter) {
-        const sql = this.ctx.storage.sql;
-        const last = sql.exec('SELECT COALESCE(MAX(sequence), 0) AS value FROM events').one().value;
-        const end = Math.min(filter.until ?? last, last);
-
-        if (afterSequence >= end || (filter.aggregateUlid !== undefined && this.#isForgotten(filter.aggregateUlid))) {
-            return { rows: [], complete: true, scannedTo: Math.max(afterSequence, end) };
-        }
-
-        // One aggregate uses the index UNIQUE (aggregate_ulid, version). In one aggregate, the version order
-        // is the order of storage. Without an aggregate, a filter on types or time has no index.
-        const indexed = filter.aggregateUlid !== undefined;
-        const windowEnd = indexed ? end : Math.min(afterSequence + SCAN_WINDOW, end);
-        const conditions = ['sequence > ?', 'sequence <= ?'];
-        const values = [afterSequence, windowEnd];
-
-        if (indexed) {
-            conditions.push('aggregate_ulid = ?');
-            values.push(filter.aggregateUlid);
-        } else {
-            conditions.push('NOT EXISTS (SELECT 1 FROM forgotten f WHERE f.aggregate_ulid = e.aggregate_ulid)');
-        }
-
-        if (filter.types !== undefined) {
-            conditions.push('type IN (SELECT value FROM json_each(?))');
-            values.push(JSON.stringify(filter.types));
-        }
-
-        if (filter.createdFrom !== undefined) {
-            conditions.push('created_at >= ?');
-            values.push(filter.createdFrom);
-        }
-
-        if (filter.createdBefore !== undefined) {
-            conditions.push('created_at < ?');
-            values.push(filter.createdBefore);
-        }
-
-        const result = page(sql.exec(
-            `SELECT sequence, aggregate_ulid, ${COLUMNS} FROM events e
-            WHERE ${conditions.join(' AND ')}
-            ORDER BY ${indexed ? 'version' : 'sequence'}
-            LIMIT ?`,
-            ...values,
-            limit + 1,
-        ), limit);
-
-        // The page stopped at the row limit or at the byte limit: the next call starts after the last row.
-        if (!result.complete) {
-            return { rows: result.rows, complete: false, scannedTo: result.rows.at(-1).sequence };
-        }
-
-        return { rows: result.rows, complete: windowEnd >= end, scannedTo: windowEnd };
-    }
-
     #isForgotten(aggregateUlid) {
         return this.ctx.storage.sql.exec('SELECT 1 FROM forgotten WHERE aggregate_ulid = ?', aggregateUlid).toArray().length > 0;
     }
@@ -1144,31 +1076,6 @@ function errorText({ name, message }) {
 
 function retryDelay(attempts) {
     return Math.min(RETRY_MS * 2 ** (attempts - 1), MAX_RETRY_MS);
-}
-
-// replay() sends a filter that passed its checks. These checks stop an error in a script that calls readAll() itself.
-function checkFilter(filter) {
-    if (filter === null || typeof filter !== 'object') {
-        throw new TypeError('durable-events: the filter of readAll() must be an object.');
-    }
-
-    const { types, aggregateUlid, until, createdFrom, createdBefore } = filter;
-
-    if (types !== undefined && !(Array.isArray(types) && types.length > 0 && types.every((type) => typeof type === 'string'))) {
-        throw new TypeError('durable-events: the filter "types" must be an array of event names.');
-    }
-
-    for (const [key, value] of [['aggregateUlid', aggregateUlid], ['createdFrom', createdFrom], ['createdBefore', createdBefore]]) {
-        if (value !== undefined && typeof value !== 'string') {
-            throw new TypeError(`durable-events: the filter "${key}" must be a string.`);
-        }
-    }
-
-    if (until !== undefined && !(Number.isInteger(until) && until >= 0)) {
-        throw new TypeError(`durable-events: the filter "until" must be an integer of 0 or more, not ${until}.`);
-    }
-
-    return { types, aggregateUlid, until, createdFrom, createdBefore };
 }
 
 function checkLimit(limit) {

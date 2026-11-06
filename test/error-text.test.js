@@ -123,8 +123,6 @@ describe('error messages for values that are not valid', () => {
 
         await caught(() => replay({ limit: bad }), 'USAGE');
         await caught(() => replay({ after: Object.create(null) }), 'USAGE');
-        await caught(() => replay({ createdFrom: bad }), 'USAGE');
-        await caught(() => replay({ createdBefore: Object.create(null) }), 'USAGE');
         await caught(() => redeliver({ limit: bad }), 'USAGE');
         await caught(() => UserAggregateRoot.history(ulid(), { after: bad }), 'USAGE');
         await caught(() => UserAggregateRoot.load(bad), 'INVALID_ULID');

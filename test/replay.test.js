@@ -72,6 +72,7 @@ class FailsAt extends EventConsumer {
 
 const storeStub = (name) => env.EVENT_STORE.getByName(name);
 const newStore = () => `replay-${ulid()}`;
+const added = (version, name = `task ${version}`) => storedEvent(version, 'TaskAdded', { name, priority: 'low' }, 3);
 
 // The sequence numbers of an instance, in order.
 async function sequences(name) {
@@ -452,5 +453,91 @@ describe('forget()', () => {
 
         expect(await deliveryRows(name)).toEqual([]);
         expect(await users.redeliver(user.ulid)).toBe(0);
+    });
+});
+
+describe('replay() end', () => {
+    it('gives an event that a save() stores while the consumers handle the last page', async () => {
+        const name = newStore();
+        const listUlid = ulid();
+        await storeStub(name).append('TaskListAggregateRoot', listUlid, 0, [added(1), added(2)]);
+
+        let appended = false;
+
+        // The live save() of version 3 comes while replay() handles version 2, the last stored event.
+        class SaveDuringReplay extends EventConsumer {
+            async handle(event) {
+                seen.push(entry(this, event));
+
+                if (event.meta.version === 2 && !appended) {
+                    appended = true;
+                    await storeStub(name).append('TaskListAggregateRoot', listUlid, 2, [added(3)]);
+                }
+            }
+        }
+
+        const result = await replay({ store: name, consumers: [SaveDuringReplay] });
+
+        expect(seen).toEqual(['SaveDuringReplay TaskAdded@1', 'SaveDuringReplay TaskAdded@2', 'SaveDuringReplay TaskAdded@3']);
+        expect(result).toMatchObject({ events: 3, done: true });
+    });
+
+    it('reports done: false when it stops at the limit', async () => {
+        const name = newStore();
+        await storeStub(name).append('TaskListAggregateRoot', ulid(), 0, [added(1), added(2)]);
+
+        expect(await replay({ store: name, consumers: [Projection], limit: 2 })).toMatchObject({ events: 2, done: false });
+        const all = await sequences(name);
+        expect(await replay({ store: name, consumers: [Projection], after: all[1] })).toEqual({ lastSequence: all[1], events: 0, done: true });
+    });
+});
+
+describe('Consumer errors in replay()', () => {
+    it('give the sequence of the failed event', async () => {
+        const name = newStore();
+        await storeStub(name).append('TaskListAggregateRoot', ulid(), 0, [added(1), added(2), added(3)]);
+        const all = await sequences(name);
+
+        class FailsAtTwo extends EventConsumer {
+            handle(event) {
+                if (event.meta.version === 2) {
+                    throw new Error('Consumer failure for the test.');
+                }
+            }
+        }
+
+        const error = await replay({ store: name, consumers: [FailsAtTwo] }).catch((caught) => caught);
+
+        expect(error).toBeInstanceOf(ConsumerError);
+        expect(error).toMatchObject({ resumeAfter: 0, sequence: all[1] });
+        expect(error.event.meta.version).toBe(2);
+        expect(error.toJSON()).toMatchObject({ resumeAfter: 0, sequence: all[1] });
+    });
+
+    it('name the exact event of a consumer with handleAll()', async () => {
+        const name = newStore();
+        await storeStub(name).append('TaskListAggregateRoot', ulid(), 0, [added(1), added(2), added(3), added(4)]);
+        const all = await sequences(name);
+        const calls = [];
+
+        class BatchFailsAtThree extends EventConsumer {
+            handleAll(batch) {
+                calls.push(batch.map((event) => event.meta.version));
+
+                if (batch.some((event) => event.meta.version === 3)) {
+                    throw new Error('Consumer failure for the test.');
+                }
+            }
+        }
+
+        const error = await replay({ store: name, consumers: [BatchFailsAtThree] }).catch((caught) => caught);
+
+        expect(error).toBeInstanceOf(ConsumerError);
+        expect(error.event.meta.version).toBe(3);
+        expect(error.events.map((event) => event.meta.version)).toEqual([3]);
+        expect(error.sequence).toBe(all[2]);
+
+        // The batch, then one event for each call up to the failed event.
+        expect(calls).toEqual([[1, 2, 3, 4], [1], [2], [3]]);
     });
 });

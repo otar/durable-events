@@ -302,7 +302,7 @@ describe('readAll()', () => {
 
         // A limit that equals the number of rows is complete.
         expect((await stub(name).readAll(0, 3)).complete).toBe(true);
-        expect(await stub(name).readAll(second.rows[0].sequence, 2)).toEqual({ rows: [], complete: true, scannedTo: second.rows[0].sequence });
+        expect(await stub(name).readAll(second.rows[0].sequence, 2)).toEqual({ rows: [], complete: true });
     });
 
     it('does not return the events of forgotten aggregates', async () => {
@@ -318,7 +318,7 @@ describe('readAll()', () => {
 
     it('rejects a limit that is not valid, and returns an empty page for an unknown instance', async () => {
         await expect(settle(() => stub(newName()).readAll(0, 0))).rejects.toThrow(TypeError);
-        expect(await stub(newName()).readAll(0, 10)).toEqual({ rows: [], complete: true, scannedTo: 0 });
+        expect(await stub(newName()).readAll(0, 10)).toEqual({ rows: [], complete: true });
     });
 });
 

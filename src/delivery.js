@@ -1,7 +1,7 @@
 import { config, eventClass } from './config.js';
 import { ConsumerError, DurableEventsError, metaOf, textOf } from './errors.js';
 import { EventConsumer } from './event-consumer.js';
-import { ownList, rebuild } from './events.js';
+import { rebuild } from './events.js';
 import { callStore } from './store.js';
 import { isUlid, ulid } from './ulid.js';
 
@@ -447,24 +447,17 @@ export async function stats(options = {}) {
  * again for the same event. Returns the last sequence number, for the next call with `after`.
  */
 export async function replay(options = {}) {
-    checkOptions('replay', options, [
-        'consumers', 'store', 'binding', 'after', 'until', 'limit', 'types', 'aggregateUlid', 'createdFrom', 'createdBefore',
-    ]);
-    const { consumers, store = config.store, binding = config.binding, after = 0, until, limit = Infinity } = options;
+    checkOptions('replay', options, ['consumers', 'store', 'binding', 'after', 'limit']);
+    const { consumers, store = config.store, binding = config.binding, after = 0, limit = Infinity } = options;
 
     if (!Number.isInteger(after) || after < 0) {
         throw usage(`replay() needs "after" as an integer of 0 or more, not ${textOf(after)}.`);
-    }
-
-    if (until !== undefined && (!Number.isInteger(until) || until < after)) {
-        throw usage(`replay() needs "until" as an integer that is not less than "after" (${textOf(after)}), not ${textOf(until)}.`);
     }
 
     if (limit !== Infinity && (!Number.isInteger(limit) || limit < 1)) {
         throw usage(`replay() needs "limit" as an integer of 1 or more, not ${textOf(limit)}.`);
     }
 
-    const filter = await replayFilter(options);
     const instances = replayConsumers(consumers);
     const locator = { binding, name: store };
     const isForgotten = (event) => forgotten.has(keyOf(locator, event.meta.aggregateUlid));
@@ -473,12 +466,7 @@ export async function replay(options = {}) {
     let done = false;
 
     while (count < limit) {
-        if (until !== undefined && sequence >= until) {
-            done = true;
-            break;
-        }
-
-        const page = await callStore(locator, 'readAll', sequence, Math.min(REPLAY_PAGE, limit - count), ...(filter ? [filter] : []));
+        const page = await callStore(locator, 'readAll', sequence, Math.min(REPLAY_PAGE, limit - count));
         const rows = page.rows;
 
         if (rows.length > 0) {
@@ -495,9 +483,8 @@ export async function replay(options = {}) {
             }
 
             count += rows.length;
+            sequence = rows.at(-1).sequence;
         }
-
-        sequence = Math.max(sequence, page.scannedTo);
 
         // The end is a read without rows, after the consumers handled the earlier rows. Thus an event that a
         // save() stores after this read gets its live delivery after replay() wrote the earlier events.
@@ -507,75 +494,7 @@ export async function replay(options = {}) {
         }
     }
 
-    // The limit and until can stop at the same event.
-    if (until !== undefined && sequence >= until) {
-        done = true;
-    }
-
-    return { lastSequence: until === undefined ? sequence : Math.min(sequence, until), events: count, done };
-}
-
-// The filter for readAll(), or undefined. Event classes become their stored names, also the former names.
-async function replayFilter({ types, aggregateUlid, until, createdFrom, createdBefore }) {
-    if ([types, aggregateUlid, until, createdFrom, createdBefore].every((value) => value === undefined)) {
-        return undefined;
-    }
-
-    const filter = {};
-
-    if (types !== undefined) {
-        if (!Array.isArray(types) || types.length === 0) {
-            throw usage('replay() needs "types" as an array of event classes.');
-        }
-
-        const names = new Set();
-
-        for (const EventClass of types) {
-            const known = typeof EventClass === 'function' && await eventClass(EventClass.name).catch(() => null);
-
-            if (known !== EventClass) {
-                throw usage(`${textOf(EventClass?.name ?? EventClass)} in "types" is not an event class from the events folder.`);
-            }
-
-            names.add(EventClass.name);
-            ownList(EventClass, 'formerNames').forEach((name) => names.add(name));
-        }
-
-        filter.types = [...names];
-    }
-
-    if (aggregateUlid !== undefined) {
-        if (!isUlid(aggregateUlid)) {
-            throw new DurableEventsError('INVALID_ULID', `durable-events: "${textOf(aggregateUlid)}" in "aggregateUlid" is not a valid ULID.`);
-        }
-
-        filter.aggregateUlid = aggregateUlid;
-    }
-
-    if (until !== undefined) {
-        filter.until = until;
-    }
-
-    // The library stores createdAt as toISOString(). Thus a text compare gives the order of time.
-    for (const [key, value] of [['createdFrom', createdFrom], ['createdBefore', createdBefore]]) {
-        if (value !== undefined) {
-            const time = value instanceof Date || typeof value === 'string' ? new Date(value) : new Date(NaN);
-
-            // A year after 9999 has another text form, thus the text compare in the event store fails for it.
-            if (Number.isNaN(time.getTime()) || time.getUTCFullYear() < 0 || time.getUTCFullYear() > 9999) {
-                throw usage(`replay() needs "${key}" as a Date or an ISO 8601 string from the years 0 to 9999, not ${textOf(value)}.`);
-            }
-
-            filter[key] = time.toISOString();
-        }
-    }
-
-    // The same time for both gives an empty range, as after equal to until does.
-    if (filter.createdFrom !== undefined && filter.createdBefore !== undefined && filter.createdFrom > filter.createdBefore) {
-        throw usage('replay() needs "createdFrom" at or before "createdBefore".');
-    }
-
-    return filter;
+    return { lastSequence: sequence, events: count, done };
 }
 
 /**
