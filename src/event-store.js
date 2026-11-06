@@ -245,7 +245,7 @@ export class EventStore extends DurableObject {
 
             sql.exec('UPDATE deliveries SET delivered = ?, lease_until = ? WHERE aggregate_ulid = ?', delivered, Date.now() + LEASE_MS, aggregateUlid);
 
-            return { owned: true, rows: this.#rowsAfter(aggregateUlid, delivered), ...this.#behindOf(aggregateUlid) };
+            return { owned: true, rows: this.#rowsBetween(aggregateUlid, delivered, Number.MAX_SAFE_INTEGER), ...this.#behindOf(aggregateUlid) };
         });
     }
 
@@ -289,7 +289,7 @@ export class EventStore extends DurableObject {
 
             this.ctx.storage.sql.exec('UPDATE deliveries SET lease = ?, lease_until = ? WHERE aggregate_ulid = ?', token, now + LEASE_MS, aggregateUlid);
 
-            return { claimed: true, delivered: row.delivered, rows: this.#rowsAfter(aggregateUlid, row.delivered), ...this.#behindOf(aggregateUlid) };
+            return { claimed: true, delivered: row.delivered, rows: this.#rowsBetween(aggregateUlid, row.delivered, Number.MAX_SAFE_INTEGER), ...this.#behindOf(aggregateUlid) };
         });
     }
 
@@ -935,15 +935,6 @@ export class EventStore extends DurableObject {
             aggregateUlid,
             afterVersion,
             untilVersion,
-            DELIVERY_PAGE + 1,
-        ), DELIVERY_PAGE).rows;
-    }
-
-    #rowsAfter(aggregateUlid, version) {
-        return page(this.ctx.storage.sql.exec(
-            `SELECT ${COLUMNS} FROM events WHERE aggregate_ulid = ? AND version > ? ORDER BY version LIMIT ?`,
-            aggregateUlid,
-            version,
             DELIVERY_PAGE + 1,
         ), DELIVERY_PAGE).rows;
     }
