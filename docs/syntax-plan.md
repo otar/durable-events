@@ -17,7 +17,7 @@
 > - `static independent` is removed. If a consumer fails, the other consumers continue, and the failed consumer catches up later.
 > - `replay()` has filters. `rebuild()` makes the read model of one consumer again, with a pause of its live deliveries.
 >
-> The unreleased version after 0.4.0 changes more decisions. This file does not describe them in the sections below:
+> Version 0.5.0 changes more decisions. This file does not describe them in the sections below:
 >
 > - `rebuild()` is removed.
 > - The `replay()` filters are removed. `replay()` has only the options `consumers`, `store`, `binding`, `after`, and `limit`.
@@ -968,7 +968,7 @@ Implemented in version 0.4.0:
 - `testEvent()`, and `fromHistory()` with events from the library. With the events of `history()`, `fromHistory()` gives the state at an earlier version.
 - The removal of the code for older versions, because the library has no users yet. This code changed older tables. It also delivered without a lease for an event store of version 0.2, and it checked the field `static store` of version 0.1.
 
-Implemented after version 0.4.0 (not released):
+Implemented in version 0.5.0:
 
 - A failed consumer stops the delivery of the aggregate for all consumers. The next `save()`, `AggregateRoot.redeliver()`, or the cron `redeliver()` gives the events again to all consumers, from the failed event.
 - `listBehind()` lists the stopped deliveries. `skip()` skips the failed event for all consumers.
