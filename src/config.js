@@ -98,11 +98,6 @@ export function setupDurableEvents(options = {}) {
             throw usage(`the consumers ${names.get(Consumer.name)} and ${keys[index]} have the same class name ${Consumer.name}. Each consumer needs its own name.`);
         }
 
-        if (Consumer.independent !== undefined) {
-            throw usage(`${Consumer.name} has static independent, but the library does not have this field any more. `
-                + 'Remove it: if a consumer fails, the other consumers continue, and the failed consumer catches up later.');
-        }
-
         names.set(Consumer.name, keys[index]);
     }
 

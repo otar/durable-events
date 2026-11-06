@@ -7,7 +7,7 @@ export interface EventMeta {
     readonly type: string;
     readonly aggregateType: string;
     readonly aggregateUlid: string;
-    /** The name of the event store instance: 'global', the name of store() or storeName, or the ULID for 'per-aggregate'. */
+    /** The name of the event store instance: 'global', or the name of store() or storeName. */
     readonly store: string;
     /** The version of the aggregate after this event. The first event has version 1. */
     readonly version: number;

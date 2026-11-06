@@ -565,12 +565,6 @@ function checkClass(AggregateClass) {
         throw usage('an aggregate class needs a name, because the name is the aggregate type in the event store. '
             + 'Write, for example, export default class UserAggregateRoot extends AggregateRoot.');
     }
-
-    // The 'per-aggregate' mode is removed. A class with the field must not read the default instance without an error.
-    if (AggregateClass.defaultStore !== undefined) {
-        throw usage(`${AggregateClass.name} has static defaultStore, but the library does not have this field any more. `
-            + "Remove it. For 'global', nothing else changes. For 'per-aggregate', set static storeName = null and use store(ulid).");
-    }
 }
 
 // The stored aggregate types that belong to a class: its name and its former names.

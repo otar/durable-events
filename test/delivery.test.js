@@ -523,14 +523,6 @@ describe('Consumer errors', () => {
         await user.markActive().save();
         expect(seen).toEqual(['OnlyProjection UserCreated@1', 'OnlyProjection UserMarkedActive@2']);
     });
-
-    it('make setupDurableEvents() reject a consumer with static independent', () => {
-        class Analytics extends EventConsumer {
-            static independent = true;
-        }
-
-        expect(() => setupDurableEvents({ events, consumers: [Analytics] })).toThrow('static independent');
-    });
 });
 
 describe('handleAll()', () => {

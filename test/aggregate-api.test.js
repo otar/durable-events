@@ -262,23 +262,6 @@ describe('class checks', () => {
         expect(error.message).toContain('needs a name');
         await caught(() => Anonymous.start(), 'USAGE');
     });
-
-    it('throws for a class with static defaultStore, also an inherited one', async () => {
-        class PerAggregate extends UserAggregateRoot {
-            static defaultStore = 'per-aggregate';
-        }
-
-        class InheritsIt extends PerAggregate {}
-
-        const error = await caught(() => PerAggregate.load(ulid()), 'USAGE');
-        expect(error.message).toContain('static defaultStore');
-        expect(error.message).toContain('storeName = null');
-
-        await caught(() => InheritsIt.load(ulid()), 'USAGE');
-        expect(() => InheritsIt.start()).toThrow('static defaultStore');
-        expect(() => InheritsIt.store('x')).toThrow('static defaultStore');
-        await caught(() => PerAggregate.forget(ulid()), 'USAGE');
-    });
 });
 
 describe('storeName', () => {
