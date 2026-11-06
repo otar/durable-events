@@ -6,7 +6,7 @@ import UserAggregateRoot from './fixtures/aggregates/UserAggregateRoot.js';
 import { received } from './fixtures/consumers/RecordingConsumer.js';
 import UserCreated from './fixtures/events/UserCreated.js';
 import UserMarkedActive from './fixtures/events/UserMarkedActive.js';
-import { storedEvent } from './helpers.js';
+import { caught, storedEvent } from './helpers.js';
 
 const eventGlob = () => import.meta.glob('./fixtures/events/*.js', { eager: true, import: 'default' });
 
@@ -21,22 +21,6 @@ beforeEach(() => {
 afterEach(() => {
     delete env.GAPPY_STORE;
 });
-
-// Runs a sync or async function and returns its error. Each library error is a DurableEventsError with a code.
-async function caught(run, code) {
-    let error;
-
-    try {
-        await run();
-    } catch (caughtError) {
-        error = caughtError;
-    }
-
-    expect(error).toBeInstanceOf(DurableEventsError);
-    expect(error.code).toBe(code);
-
-    return error;
-}
 
 // An aggregate that fails in applyEvents() for UserMarkedActive when its flag is set.
 class FragileUserAggregateRoot extends UserAggregateRoot {
@@ -293,14 +277,6 @@ describe('storeName', () => {
         expect((await env.EVENT_STORE.getByName('winner').load(userUlid)).rows).toHaveLength(1);
         expect((await env.EVENT_STORE.getByName('configured').load(userUlid)).rows).toHaveLength(0);
         expect((await env.EVENT_STORE.getByName('other').load(otherUlid)).rows).toHaveLength(1);
-    });
-
-    it('rejects a storeName that is not a string, and accepts null', async () => {
-        class NumberName extends UserAggregateRoot {
-            static storeName = 7;
-        }
-
-        expect(() => NumberName.start()).toThrow('storeName must be a string');
     });
 
     it('throws for a storeName that is not a string, or empty', async () => {

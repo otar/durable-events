@@ -1,13 +1,13 @@
 import { env } from 'cloudflare:workers';
 import { beforeEach, describe, expect, it } from 'vitest';
-import { AggregateRoot, DurableEventsError, setupDurableEvents, ulid } from '../src/index.js';
+import { AggregateRoot, setupDurableEvents, ulid } from '../src/index.js';
 import NoteAggregateRoot from './fixtures/aggregates/NoteAggregateRoot.js';
 import TaskListAggregateRoot from './fixtures/aggregates/TaskListAggregateRoot.js';
 import UserAggregateRoot from './fixtures/aggregates/UserAggregateRoot.js';
 import TaskAdded from './fixtures/events/TaskAdded.js';
 import UserCreated from './fixtures/events/UserCreated.js';
 import UserMarkedActive from './fixtures/events/UserMarkedActive.js';
-import { storedEvent } from './helpers.js';
+import { caught, storedEvent } from './helpers.js';
 
 const events = import.meta.glob('./fixtures/events/*.js', { eager: true, import: 'default' });
 const stub = (name) => env.EVENT_STORE.getByName(name);
@@ -16,22 +16,6 @@ const newStore = () => `history-${ulid()}`;
 beforeEach(() => {
     setupDurableEvents({ events });
 });
-
-// Runs a sync or async function and returns its error. Each library error is a DurableEventsError with a code.
-async function caught(run, code) {
-    let error;
-
-    try {
-        await run();
-    } catch (caughtError) {
-        error = caughtError;
-    }
-
-    expect(error).toBeInstanceOf(DurableEventsError);
-    expect(error.code).toBe(code);
-
-    return error;
-}
 
 describe('AggregateRoot.history()', () => {
     it('returns the stored events as a frozen array, in version order, with meta', async () => {

@@ -6,7 +6,7 @@ import NoteAggregateRoot from './fixtures/aggregates/NoteAggregateRoot.js';
 import TaskListAggregateRoot from './fixtures/aggregates/TaskListAggregateRoot.js';
 import UserAggregateRoot from './fixtures/aggregates/UserAggregateRoot.js';
 import UserMarkedActive from './fixtures/events/UserMarkedActive.js';
-import { deliveryRows, storedEvent } from './helpers.js';
+import { deliveryRows, entry, storedEvent } from './helpers.js';
 
 const events = import.meta.glob('./fixtures/events/*.js', { eager: true, import: 'default' });
 
@@ -18,8 +18,6 @@ let metas = [];
 
 // A consumer that fails in handle() or handleAll() while this is true.
 let failing = false;
-
-const entry = (consumer, event) => `${consumer.constructor.name} ${event.meta.type}@${event.meta.version}`;
 
 class Projection extends EventConsumer {
     handle(event) {

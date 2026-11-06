@@ -4,14 +4,12 @@ import { ConcurrencyError, ConsumerError, DurableEventsError, EventConsumer, red
 import NoteAggregateRoot from './fixtures/aggregates/NoteAggregateRoot.js';
 import UserAggregateRoot from './fixtures/aggregates/UserAggregateRoot.js';
 import UserCreated from './fixtures/events/UserCreated.js';
-import { deliveryRows, expireLeases, faultyBinding, storedEvent } from './helpers.js';
+import { deliveryRows, entry, expireLeases, faultyBinding, storedEvent } from './helpers.js';
 
 const events = import.meta.glob('./fixtures/events/*.js', { eager: true, import: 'default' });
 
 // What the consumers got, as 'Consumer Type@version'.
 let seen = [];
-
-const entry = (consumer, event) => `${consumer.constructor.name} ${event.meta.type}@${event.meta.version}`;
 
 class Projection extends EventConsumer {
     handle(event) {

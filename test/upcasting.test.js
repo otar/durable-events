@@ -3,13 +3,9 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { AggregateRoot, setupDurableEvents, ulid } from '../src/index.js';
 import TaskListAggregateRoot from './fixtures/aggregates/TaskListAggregateRoot.js';
 import TaskRemoved from './fixtures/events/TaskRemoved.js';
+import { storedEvent } from './helpers.js';
 
 const globalStore = () => env.EVENT_STORE.getByName('global');
-
-// A stored row, as an older version of an event class wrote it.
-function storedEvent(version, type, payload, schemaVersion) {
-    return { eventUlid: ulid(), version, type, schemaVersion, payload: JSON.stringify(payload), metadata: null, createdAt: new Date().toISOString() };
-}
 
 beforeEach(() => {
     setupDurableEvents({

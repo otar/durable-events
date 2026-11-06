@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { AggregateRoot, DurableEventsError, EventConsumer, isUlid, setupDurableEvents, testEvent, ulid } from '../src/index.js';
+import { AggregateRoot, EventConsumer, isUlid, setupDurableEvents, testEvent, ulid } from '../src/index.js';
 import UserAggregateRoot from './fixtures/aggregates/UserAggregateRoot.js';
 import UserCreated from './fixtures/events/UserCreated.js';
 import UserMarkedActive from './fixtures/events/UserMarkedActive.js';
+import { caught } from './helpers.js';
 
 const events = import.meta.glob('./fixtures/events/*.js', { eager: true, import: 'default' });
 
@@ -13,22 +14,6 @@ beforeEach(() => {
 afterEach(() => {
     vi.useRealTimers();
 });
-
-// Runs a sync or async function and returns its error. Each library error is a DurableEventsError with a code.
-async function caught(run, code) {
-    let error;
-
-    try {
-        await run();
-    } catch (caughtError) {
-        error = caughtError;
-    }
-
-    expect(error).toBeInstanceOf(DurableEventsError);
-    expect(error.code).toBe(code);
-
-    return error;
-}
 
 // A read model in memory with the version guard of the README.
 class UserProjection extends EventConsumer {

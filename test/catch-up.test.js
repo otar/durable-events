@@ -4,7 +4,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ConsumerError, EventConsumer, listBehind, redeliver, setupDurableEvents, skip, stats, ulid } from '../src/index.js';
 import UserAggregateRoot from './fixtures/aggregates/UserAggregateRoot.js';
 import TaskListAggregateRoot from './fixtures/aggregates/TaskListAggregateRoot.js';
-import { behindRows, deliveryRows, expireLeases, expireRetries, storedEvent } from './helpers.js';
+import { behindRows, deliveryRows, entry, expireLeases, expireRetries, settle, storedEvent } from './helpers.js';
 
 const events = import.meta.glob('./fixtures/events/*.js', { eager: true, import: 'default' });
 
@@ -14,11 +14,7 @@ let seen = [];
 // The consumers that fail while their name is in this set.
 const down = new Set();
 
-const entry = (consumer, event) => `${consumer.constructor.name} ${event.meta.type}@${event.meta.version}`;
 const storeStub = (name) => env.EVENT_STORE.getByName(name);
-
-// A native promise for an RPC call. Without it, a rejected RPC call is also an unhandled rejection.
-const settle = async (call) => await call();
 const newStore = () => `behind-${ulid()}`;
 
 // A consumer that fails while it is down, or for one version in failVersions.

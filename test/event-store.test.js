@@ -3,7 +3,7 @@ import { env } from 'cloudflare:workers';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { setupDurableEvents, ulid } from '../src/index.js';
 import UserAggregateRoot from './fixtures/aggregates/UserAggregateRoot.js';
-import { deliveryRows, expireLeases, storedEvent } from './helpers.js';
+import { deliveryRows, expireLeases, settle, storedEvent } from './helpers.js';
 
 const events = import.meta.glob('./fixtures/events/*.js', { eager: true, import: 'default' });
 
@@ -21,9 +21,6 @@ async function seed(name, count, token) {
 
     return aggregateUlid;
 }
-
-// An RPC promise that rejects is reported as unhandled, unless an async function awaits it.
-const settle = async (call) => await call();
 
 const versions = (rows) => rows.map((row) => row.version);
 
