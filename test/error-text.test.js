@@ -73,12 +73,12 @@ describe('a consumer that throws a value that is not an Error', () => {
         expect(await stats({ store })).toMatchObject({ pendingDeliveries: 1, stoppedDeliveries: 1 });
     });
 
-    it('gives a ConsumerError, and the failed consumer is behind, for two consumers', async () => {
+    it('gives a ConsumerError and stops the delivery, for two consumers', async () => {
         setupDurableEvents({ events, consumers: [Fine, Thrower] });
         const store = `errors-${ulid()}`;
 
         await caught(() => UserAggregateRoot.store(store).start().create('otar@example.com', 'hash').save(), 'CONSUMER_FAILED');
-        expect(await stats({ store })).toMatchObject({ pendingDeliveries: 0, behind: 1 });
+        expect(await stats({ store })).toMatchObject({ pendingDeliveries: 1, stoppedDeliveries: 1 });
     });
 
     it('gives a ConsumerError for an Error with a symbol as its message', async () => {

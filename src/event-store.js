@@ -30,25 +30,6 @@ const DELIVERIES_TABLE = `
     ) WITHOUT ROWID
 `;
 
-// One row for each consumer that is behind the delivery cursor of an aggregate, after a failure of that consumer.
-// The consumer has the events up to position. The normal delivery leaves it out, and a catch-up gives it
-// the missing events in version order. Without a row, the consumer follows the delivery cursor.
-const BEHIND_TABLE = `
-    CREATE TABLE IF NOT EXISTS behind (
-        aggregate_ulid TEXT    NOT NULL,
-        consumer       TEXT    NOT NULL,
-        position       INTEGER NOT NULL,
-        attempts       INTEGER NOT NULL,
-        retry_at       INTEGER NOT NULL,
-        since          TEXT    NOT NULL,
-        failed_at      TEXT    NOT NULL,
-        error          TEXT,
-        lease          TEXT,
-        lease_until    INTEGER NOT NULL DEFAULT 0,
-        PRIMARY KEY (aggregate_ulid, consumer)
-    ) WITHOUT ROWID
-`;
-
 // The aggregates that forget() erased.
 const FORGOTTEN_TABLE = `
     CREATE TABLE IF NOT EXISTS forgotten (
@@ -67,10 +48,6 @@ const LEASE_MS = 60_000;
 
 // The maximum number of events in one page of a delivery. handleAll() gets one page in one call.
 const DELIVERY_PAGE = 100;
-
-// The wait before the next catch-up of a consumer after a failure: 1 minute, doubled each time, up to 1 hour.
-const RETRY_MS = 60_000;
-const MAX_RETRY_MS = 3_600_000;
 
 // A stored error message has at most this number of characters.
 const MAX_ERROR_LENGTH = 500;
@@ -176,7 +153,6 @@ export class EventStore extends DurableObject {
 
             if (token !== undefined) {
                 result.delivery = this.#lease(aggregateUlid, token, expectedVersion);
-                Object.assign(result, this.#behindOf(aggregateUlid));
             }
 
             return result;
@@ -187,16 +163,13 @@ export class EventStore extends DurableObject {
      * Records that the holder of the lease delivered the events up to a version.
      * Returns the next page of events to deliver. No rows: the delivery is complete, and the lease is free.
      * With release, the lease is free at once, for example after a consumer error.
-     *
-     * report.behind: the consumers that failed in this batch, each with its position: the version before its
-     * failed event. Each one gets a row in the table behind. report.error: the error of a stopped delivery.
-     * The result has behind (the consumers that the delivery leaves out) and due (the consumers whose catch-up can start).
+     * report.error: the error of a stopped delivery.
      */
     ack(aggregateUlid, token, deliveredVersion, release = false, report = undefined) {
         checkReport(report);
 
         if (!this.#tables(false)) {
-            return { owned: false, rows: [], behind: [], due: [] };
+            return { owned: false, rows: [] };
         }
 
         const sql = this.ctx.storage.sql;
@@ -206,18 +179,13 @@ export class EventStore extends DurableObject {
 
             // Another call took the lease, or forget() erased the aggregate.
             if (!row || row.lease !== token) {
-                return { owned: false, rows: [], ...this.#behindOf(aggregateUlid) };
+                return { owned: false, rows: [] };
             }
 
             // forget() keeps the row of an active delivery, so that it can wait for the end of the delivery.
             if (this.#isForgotten(aggregateUlid)) {
                 sql.exec('DELETE FROM deliveries WHERE aggregate_ulid = ?', aggregateUlid);
-                return { owned: false, rows: [], behind: [], due: [] };
-            }
-
-            // Only when the cursor moves: a retry of the same call does not write the rows again.
-            if (report?.behind && deliveredVersion > row.delivered) {
-                this.#addBehind(aggregateUlid, report.behind, row.delivered, deliveredVersion);
+                return { owned: false, rows: [] };
             }
 
             const delivered = Math.max(row.delivered, deliveredVersion);
@@ -225,7 +193,7 @@ export class EventStore extends DurableObject {
 
             if (delivered >= last) {
                 sql.exec('DELETE FROM deliveries WHERE aggregate_ulid = ?', aggregateUlid);
-                return { owned: true, rows: [], ...this.#behindOf(aggregateUlid) };
+                return { owned: true, rows: [] };
             }
 
             if (release) {
@@ -240,66 +208,22 @@ export class EventStore extends DurableObject {
                     aggregateUlid,
                 );
 
-                return { owned: true, rows: [], ...this.#behindOf(aggregateUlid) };
+                return { owned: true, rows: [] };
             }
 
             sql.exec('UPDATE deliveries SET delivered = ?, lease_until = ? WHERE aggregate_ulid = ?', delivered, Date.now() + LEASE_MS, aggregateUlid);
 
-            return { owned: true, rows: this.#rowsBetween(aggregateUlid, delivered, Number.MAX_SAFE_INTEGER), ...this.#behindOf(aggregateUlid) };
+            return { owned: true, rows: this.#rowsAfter(aggregateUlid, delivered) };
         });
     }
 
     /**
      * Takes the delivery lease of an aggregate for redeliver(), if the aggregate has events to deliver
-     * and the lease is free. Returns the first page of these events. The result also has behind and due.
+     * and the lease is free. Returns the first page of these events.
      * With aggregateTypes, the stored aggregate type must be one of these names. Else the result has
      * mismatch, and nothing changes.
      */
     claim(aggregateUlid, token, aggregateTypes = undefined) {
-        if (!this.#tables(false)) {
-            return { claimed: false, rows: [], behind: [], due: [] };
-        }
-
-        return this.ctx.storage.transactionSync(() => {
-            const mismatch = this.#mismatch(aggregateUlid, aggregateTypes);
-
-            if (mismatch) {
-                return { claimed: false, mismatch, rows: [], behind: [], due: [] };
-            }
-
-            const row = this.#delivery(aggregateUlid);
-
-            if (!row) {
-                return { claimed: false, rows: [], ...this.#behindOf(aggregateUlid) };
-            }
-
-            const now = Date.now();
-
-            if (this.#isForgotten(aggregateUlid)) {
-                if (row.lease === null || row.lease_until <= now) {
-                    this.ctx.storage.sql.exec('DELETE FROM deliveries WHERE aggregate_ulid = ?', aggregateUlid);
-                }
-
-                return { claimed: false, rows: [], behind: [], due: [] };
-            }
-
-            if (row.lease !== null && row.lease_until > now && row.lease !== token) {
-                return { claimed: false, busy: true, rows: [], ...this.#behindOf(aggregateUlid) };
-            }
-
-            this.ctx.storage.sql.exec('UPDATE deliveries SET lease = ?, lease_until = ? WHERE aggregate_ulid = ?', token, now + LEASE_MS, aggregateUlid);
-
-            return { claimed: true, delivered: row.delivered, rows: this.#rowsBetween(aggregateUlid, row.delivered, Number.MAX_SAFE_INTEGER), ...this.#behindOf(aggregateUlid) };
-        });
-    }
-
-    /**
-     * Takes the lease of one consumer that is behind for one aggregate, for its catch-up. Without force, the
-     * retry time of the row must be past. Returns the events after the position of the consumer, up to the
-     * delivery cursor. finished: the consumer was at the cursor, and the row is gone. With aggregateTypes,
-     * the stored aggregate type must be one of these names. Else the result has mismatch, and nothing changes.
-     */
-    claimBehind(aggregateUlid, consumer, token, force = false, aggregateTypes = undefined) {
         if (!this.#tables(false)) {
             return { claimed: false, rows: [] };
         }
@@ -311,207 +235,41 @@ export class EventStore extends DurableObject {
                 return { claimed: false, mismatch, rows: [] };
             }
 
-            const row = this.#behindRow(aggregateUlid, consumer);
+            const row = this.#delivery(aggregateUlid);
 
             if (!row) {
                 return { claimed: false, rows: [] };
             }
 
             const now = Date.now();
-            const leased = row.lease !== null && row.lease_until > now && row.lease !== token;
 
             if (this.#isForgotten(aggregateUlid)) {
-                if (!leased) {
-                    this.#deleteBehind(aggregateUlid, consumer);
+                if (row.lease === null || row.lease_until <= now) {
+                    this.ctx.storage.sql.exec('DELETE FROM deliveries WHERE aggregate_ulid = ?', aggregateUlid);
                 }
 
                 return { claimed: false, rows: [] };
             }
 
-            if (leased) {
+            if (row.lease !== null && row.lease_until > now && row.lease !== token) {
                 return { claimed: false, busy: true, rows: [] };
             }
 
-            if (!force && row.retry_at > now && row.lease !== token) {
-                return { claimed: false, waiting: true, retryAt: row.retry_at, rows: [] };
-            }
+            this.ctx.storage.sql.exec('UPDATE deliveries SET lease = ?, lease_until = ? WHERE aggregate_ulid = ?', token, now + LEASE_MS, aggregateUlid);
 
-            const cursor = this.#cursor(aggregateUlid);
-
-            if (row.position >= cursor) {
-                // A delivery that runs now leaves the consumer out. Thus the row stays until that delivery ends.
-                if (this.#sharedLeaseActive(aggregateUlid, now)) {
-                    return { claimed: false, busy: true, rows: [] };
-                }
-
-                this.#deleteBehind(aggregateUlid, consumer);
-                return { claimed: true, finished: true, position: row.position, rows: [] };
-            }
-
-            this.ctx.storage.sql.exec(
-                'UPDATE behind SET lease = ?, lease_until = ? WHERE aggregate_ulid = ? AND consumer = ?',
-                token,
-                now + LEASE_MS,
-                aggregateUlid,
-                consumer,
-            );
-
-            return { claimed: true, position: row.position, rows: this.#rowsBetween(aggregateUlid, row.position, cursor) };
+            return { claimed: true, delivered: row.delivered, rows: this.#rowsAfter(aggregateUlid, row.delivered) };
         });
     }
 
     /**
-     * Records the progress of a catch-up: the consumer has the events up to position. With an error, the
-     * catch-up failed at the event after position: the lease is free, and the retry time moves.
-     * Without an error, it returns the next events up to the delivery cursor. finished: the row is gone.
+     * Returns one page of the stopped deliveries, in the order of the aggregate ULID, without payloads.
+     * For an operator: each row has the failed event and the last error.
      */
-    ackBehind(aggregateUlid, consumer, token, position, error = undefined) {
-        if (!Number.isInteger(position) || position < 0) {
-            throw new TypeError(`durable-events: ackBehind() needs a position that is an integer of 0 or more, not ${position}.`);
-        }
-
-        if (error !== undefined) {
-            checkError(error);
-        }
-
-        if (!this.#tables(false)) {
-            return { owned: false, rows: [] };
-        }
-
-        const sql = this.ctx.storage.sql;
-
-        return this.ctx.storage.transactionSync(() => {
-            const row = this.#behindRow(aggregateUlid, consumer);
-
-            if (!row || row.lease !== token) {
-                return { owned: false, rows: [] };
-            }
-
-            if (this.#isForgotten(aggregateUlid)) {
-                this.#deleteBehind(aggregateUlid, consumer);
-                return { owned: false, rows: [] };
-            }
-
-            const now = Date.now();
-            const moved = position > row.position;
-            const newPosition = Math.max(row.position, position);
-
-            if (error !== undefined) {
-                // attempts counts the failures at the same event. It starts again when the position moves.
-                const attempts = moved ? 1 : row.attempts + 1;
-
-                sql.exec(
-                    `UPDATE behind SET position = ?, attempts = ?, retry_at = ?, failed_at = ?, error = ?, lease = NULL, lease_until = 0
-                    WHERE aggregate_ulid = ? AND consumer = ?`,
-                    newPosition,
-                    attempts,
-                    now + retryDelay(attempts),
-                    new Date(now).toISOString(),
-                    errorText(error),
-                    aggregateUlid,
-                    consumer,
-                );
-
-                return { owned: true, rows: [] };
-            }
-
-            const cursor = this.#cursor(aggregateUlid);
-
-            if (newPosition >= cursor) {
-                if (!this.#sharedLeaseActive(aggregateUlid, now)) {
-                    this.#deleteBehind(aggregateUlid, consumer);
-                    return { owned: true, finished: true, rows: [] };
-                }
-
-                // A delivery runs now and leaves the consumer out. The next catch-up continues after that delivery.
-                sql.exec(
-                    `UPDATE behind SET position = ?, retry_at = ?, error = CASE WHEN ? THEN NULL ELSE error END, lease = NULL, lease_until = 0
-                    WHERE aggregate_ulid = ? AND consumer = ?`,
-                    newPosition,
-                    now,
-                    moved ? 1 : 0,
-                    aggregateUlid,
-                    consumer,
-                );
-
-                return { owned: true, rows: [] };
-            }
-
-            // The consumer passed the event of the last error. Thus the error does not describe the row any more.
-            sql.exec(
-                `UPDATE behind SET position = ?, error = CASE WHEN ? THEN NULL ELSE error END, lease_until = ?
-                WHERE aggregate_ulid = ? AND consumer = ?`,
-                newPosition,
-                moved ? 1 : 0,
-                now + LEASE_MS,
-                aggregateUlid,
-                consumer,
-            );
-
-            return { owned: true, rows: this.#rowsBetween(aggregateUlid, newPosition, cursor) };
-        });
-    }
-
-    /**
-     * Returns the consumers that are behind and can start a catch-up: with a past retry time (or each one, with
-     * force), without an active lease, of the given consumer names. The oldest retry time first.
-     */
-    dueBehind(limit = 100, consumers = [], force = false) {
+    listBehind(limit = 50, after = null) {
         checkLimit(limit);
 
-        if (!Array.isArray(consumers) || !consumers.every((name) => typeof name === 'string')) {
-            throw new TypeError('durable-events: dueBehind() needs an array of consumer names.');
-        }
-
-        if (!this.#tables(false) || consumers.length === 0) {
-            return [];
-        }
-
-        const now = Date.now();
-        const sql = this.ctx.storage.sql;
-
-        // A catch-up that stopped before its last report can leave a row of a forgotten aggregate. Nothing else reads it.
-        sql.exec(
-            `DELETE FROM behind WHERE (lease IS NULL OR lease_until <= ?)
-                AND EXISTS (SELECT 1 FROM forgotten f WHERE f.aggregate_ulid = behind.aggregate_ulid)`,
-            now,
-        );
-
-        // Up to limit rows for each consumer: the old rows of one failing consumer do not hide the rows of the others.
-        return sql.exec(
-            `SELECT aggregateUlid, consumer, aggregateType FROM (
-                SELECT b.aggregate_ulid AS aggregateUlid, b.consumer AS consumer, b.retry_at AS retryAt,
-                    (SELECT e.aggregate_type FROM events e WHERE e.aggregate_ulid = b.aggregate_ulid ORDER BY e.version DESC LIMIT 1) AS aggregateType,
-                    ROW_NUMBER() OVER (PARTITION BY b.consumer ORDER BY b.retry_at, b.aggregate_ulid) AS n
-                FROM behind b
-                WHERE b.consumer IN (SELECT value FROM json_each(?))
-                    AND (? OR b.retry_at <= ?)
-                    AND (b.lease IS NULL OR b.lease_until <= ?)
-                    AND NOT EXISTS (SELECT 1 FROM forgotten f WHERE f.aggregate_ulid = b.aggregate_ulid)
-            )
-            WHERE n <= ?
-            ORDER BY retryAt, aggregateUlid, consumer`,
-            JSON.stringify(consumers),
-            force ? 1 : 0,
-            now,
-            now,
-            limit,
-        ).toArray();
-    }
-
-    /**
-     * Returns one page of the consumers that are behind, and of the stopped deliveries (consumer null),
-     * without payloads. For an operator: each row has the failed event and the last error.
-     */
-    listBehind(consumer = null, limit = 50, after = null) {
-        checkLimit(limit);
-
-        if (consumer !== null && typeof consumer !== 'string') {
-            throw new TypeError('durable-events: listBehind() needs a consumer name or null.');
-        }
-
-        if (after !== null && !(Array.isArray(after) && after.length === 2 && after.every((part) => typeof part === 'string'))) {
-            throw new TypeError('durable-events: listBehind() needs "after" as [consumer, aggregateUlid] or null.');
+        if (after !== null && typeof after !== 'string') {
+            throw new TypeError('durable-events: listBehind() needs "after" as an aggregate ULID or null.');
         }
 
         if (!this.#tables(false)) {
@@ -519,30 +277,17 @@ export class EventStore extends DurableObject {
         }
 
         const sql = this.ctx.storage.sql;
-        const now = Date.now();
-
-        // The stopped deliveries have the consumer key '', thus they come first.
         const rows = sql.exec(
-            `SELECT * FROM (
-                SELECT '' AS consumer_key, d.aggregate_ulid, d.delivered AS position, NULL AS attempts, NULL AS retry_at,
-                    d.failed_at AS since, d.failed_at, d.error
-                FROM deliveries d
-                WHERE (d.lease IS NULL OR d.lease_until <= ?)
-                UNION ALL
-                SELECT b.consumer, b.aggregate_ulid, b.position, b.attempts, b.retry_at, b.since, b.failed_at, b.error
-                FROM behind b
-            ) r
-            WHERE NOT EXISTS (SELECT 1 FROM forgotten f WHERE f.aggregate_ulid = r.aggregate_ulid)
-                AND (? IS NULL OR r.consumer_key = ?)
-                AND (? IS NULL OR (r.consumer_key, r.aggregate_ulid) > (?, ?))
-            ORDER BY r.consumer_key, r.aggregate_ulid
+            `SELECT d.aggregate_ulid, d.delivered, d.failed_at, d.error
+            FROM deliveries d
+            WHERE (d.lease IS NULL OR d.lease_until <= ?)
+                AND NOT EXISTS (SELECT 1 FROM forgotten f WHERE f.aggregate_ulid = d.aggregate_ulid)
+                AND (? IS NULL OR d.aggregate_ulid > ?)
+            ORDER BY d.aggregate_ulid
             LIMIT ?`,
-            now,
-            consumer,
-            consumer,
-            after === null ? null : 1,
-            after?.[0] ?? null,
-            after?.[1] ?? null,
+            Date.now(),
+            after,
+            after,
             limit + 1,
         ).toArray();
 
@@ -551,42 +296,31 @@ export class EventStore extends DurableObject {
             const failed = sql.exec(
                 'SELECT event_ulid, type, sequence, aggregate_type FROM events WHERE aggregate_ulid = ? AND version = ?',
                 row.aggregate_ulid,
-                row.position + 1,
+                row.delivered + 1,
             ).toArray()[0];
 
             return {
-                consumer: row.consumer_key === '' ? null : row.consumer_key,
                 aggregateUlid: row.aggregate_ulid,
                 aggregateType: failed?.aggregate_type ?? null,
-                position: row.position,
-                failedVersion: row.position + 1,
+                position: row.delivered,
+                failedVersion: row.delivered + 1,
                 eventUlid: failed?.event_ulid ?? null,
                 type: failed?.type ?? null,
                 sequence: failed?.sequence ?? null,
-                attempts: row.attempts,
-                retryAt: row.retry_at === null ? null : new Date(row.retry_at).toISOString(),
-                since: row.since,
                 failedAt: row.failed_at,
                 error: row.error === null ? null : JSON.parse(row.error),
             };
         });
 
-        const lastRow = list.at(-1);
-
-        return { rows: list, next: more ? [lastRow.consumer ?? '', lastRow.aggregateUlid] : null };
+        return { rows: list, next: more ? list.at(-1).aggregateUlid : null };
     }
 
     /**
-     * Skips one event: the event after the position of a consumer that is behind, or, without a consumer, the
-     * event after the cursor of a stopped delivery. Refuses while a lease is active (busy).
+     * Skips one event: the event after the cursor of a stopped delivery. Refuses while a lease is active (busy).
      */
-    skip(aggregateUlid, version, consumer = null) {
+    skip(aggregateUlid, version) {
         if (!Number.isInteger(version) || version < 1) {
             throw new TypeError(`durable-events: skip() needs a version that is an integer of 1 or more, not ${version}.`);
-        }
-
-        if (consumer !== null && typeof consumer !== 'string') {
-            throw new TypeError('durable-events: skip() needs a consumer name or null.');
         }
 
         if (!this.#tables(false)) {
@@ -597,12 +331,13 @@ export class EventStore extends DurableObject {
 
         return this.ctx.storage.transactionSync(() => {
             const now = Date.now();
-            const row = consumer === null ? this.#delivery(aggregateUlid) : this.#behindRow(aggregateUlid, consumer);
-            const position = consumer === null ? row?.delivered : row?.position;
+            const row = this.#delivery(aggregateUlid);
 
             if (!row || this.#isForgotten(aggregateUlid)) {
                 return { skipped: false, position: null };
             }
+
+            const position = row.delivered;
 
             // A retry after a lost response finds the event skipped already.
             if (position >= version) {
@@ -613,37 +348,18 @@ export class EventStore extends DurableObject {
                 return { skipped: false, position, next: false };
             }
 
-            // For a consumer: an event after the delivery cursor did not go to the other consumers yet, and this
-            // consumer did not fail at it. The delivery that runs now moves the cursor.
-            if ((row.lease !== null && row.lease_until > now) || (consumer !== null && version > this.#cursor(aggregateUlid))) {
+            if (row.lease !== null && row.lease_until > now) {
                 return { skipped: false, position, busy: true };
             }
 
-            if (consumer === null) {
-                if (version >= lastVersion(sql, aggregateUlid)) {
-                    sql.exec('DELETE FROM deliveries WHERE aggregate_ulid = ?', aggregateUlid);
-                } else {
-                    sql.exec(
-                        'UPDATE deliveries SET delivered = ?, lease = NULL, lease_until = ?, error = NULL, failed_at = NULL WHERE aggregate_ulid = ?',
-                        version,
-                        now,
-                        aggregateUlid,
-                    );
-                }
-
-                return { skipped: true, position: version };
-            }
-
-            if (version >= this.#cursor(aggregateUlid) && !this.#sharedLeaseActive(aggregateUlid, now)) {
-                this.#deleteBehind(aggregateUlid, consumer);
+            if (version >= lastVersion(sql, aggregateUlid)) {
+                sql.exec('DELETE FROM deliveries WHERE aggregate_ulid = ?', aggregateUlid);
             } else {
                 sql.exec(
-                    `UPDATE behind SET position = ?, attempts = 1, retry_at = ?, error = NULL, lease = NULL, lease_until = 0
-                    WHERE aggregate_ulid = ? AND consumer = ?`,
+                    'UPDATE deliveries SET delivered = ?, lease = NULL, lease_until = ?, error = NULL, failed_at = NULL WHERE aggregate_ulid = ?',
                     version,
                     now,
                     aggregateUlid,
-                    consumer,
                 );
             }
 
@@ -698,7 +414,7 @@ export class EventStore extends DurableObject {
     /**
      * Erases the payloads and the metadata of all events of an aggregate. The versions stay, thus the aggregate cannot start again.
      * With aggregateTypes, the stored aggregate type must be one of these names.
-     * activeLeases are the tokens of the delivery and the catch-ups that run now. They stop at their next report.
+     * activeLeases has the token of the delivery that runs now. The delivery stops at its next report.
      */
     forget(aggregateUlid, aggregateTypes = undefined) {
         this.#tables(true);
@@ -715,20 +431,20 @@ export class EventStore extends DurableObject {
             sql.exec("UPDATE events SET payload = '{}', metadata = NULL WHERE aggregate_ulid = ?", aggregateUlid);
             sql.exec('INSERT OR IGNORE INTO forgotten (aggregate_ulid, forgotten_at) VALUES (?, ?)', aggregateUlid, new Date().toISOString());
 
-            return { forgotten: true, events: count, activeLeases: this.#activeLeases(aggregateUlid, this.#forgetDelivery(aggregateUlid)) };
+            return { forgotten: true, events: count, activeLeases: this.#activeLeases(aggregateUlid) };
         });
     }
 
     /**
-     * Returns the tokens of the delivery and of the catch-ups that run now for a forgotten aggregate.
-     * forget() calls it until they end.
+     * Returns the token of the delivery that runs now for a forgotten aggregate.
+     * forget() calls it until the delivery ends.
      */
     activeLeases(aggregateUlid) {
         if (!this.#tables(false)) {
             return [];
         }
 
-        return this.ctx.storage.transactionSync(() => this.#activeLeases(aggregateUlid, this.#forgetDelivery(aggregateUlid)));
+        return this.ctx.storage.transactionSync(() => this.#activeLeases(aggregateUlid));
     }
 
     /**
@@ -743,8 +459,6 @@ export class EventStore extends DurableObject {
             lastSequence: 0,
             pendingDeliveries: 0,
             stoppedDeliveries: 0,
-            behind: 0,
-            oldestBehindSince: null,
         };
 
         if (!this.#tables(false)) {
@@ -761,14 +475,6 @@ export class EventStore extends DurableObject {
                 AND NOT EXISTS (SELECT 1 FROM forgotten f WHERE f.aggregate_ulid = d.aggregate_ulid)`,
             Date.now(),
         ).one().value;
-
-        const behind = sql.exec(
-            `SELECT COUNT(*) AS count, MIN(since) AS since FROM behind b
-            WHERE NOT EXISTS (SELECT 1 FROM forgotten f WHERE f.aggregate_ulid = b.aggregate_ulid)`,
-        ).one();
-
-        stats.behind = behind.count;
-        stats.oldestBehindSince = behind.since;
 
         return stats;
     }
@@ -830,24 +536,6 @@ export class EventStore extends DurableObject {
         return null;
     }
 
-    // The consumers that are behind for an aggregate: all of them (the delivery leaves them out), and the
-    // ones whose catch-up can start now.
-    #behindOf(aggregateUlid) {
-        const now = Date.now();
-        const sql = this.ctx.storage.sql;
-        const rows = sql.exec(
-            'SELECT consumer, retry_at, lease, lease_until FROM behind WHERE aggregate_ulid = ? ORDER BY consumer',
-            aggregateUlid,
-        ).toArray();
-
-        return {
-            behind: rows.map((row) => row.consumer),
-            due: rows
-                .filter((row) => row.retry_at <= now && (row.lease === null || row.lease_until <= now))
-                .map((row) => row.consumer),
-        };
-    }
-
     // The stored aggregate type, if it is not one of the given names. Else null.
     #mismatch(aggregateUlid, aggregateTypes) {
         if (aggregateTypes === undefined || aggregateTypes === null) {
@@ -866,75 +554,19 @@ export class EventStore extends DurableObject {
         return stored && !aggregateTypes.includes(stored.aggregate_type) ? stored.aggregate_type : null;
     }
 
-    #behindRow(aggregateUlid, consumer) {
-        return this.ctx.storage.sql.exec(
-            'SELECT position, attempts, retry_at, lease, lease_until FROM behind WHERE aggregate_ulid = ? AND consumer = ?',
-            aggregateUlid,
-            consumer,
-        ).toArray()[0];
+    // The token of the active lease of a forgotten aggregate, in an array with zero or one item.
+    #activeLeases(aggregateUlid) {
+        const deliveryLease = this.#forgetDelivery(aggregateUlid);
+
+        return deliveryLease === null ? [] : [deliveryLease];
     }
 
-    #deleteBehind(aggregateUlid, consumer) {
-        this.ctx.storage.sql.exec('DELETE FROM behind WHERE aggregate_ulid = ? AND consumer = ?', aggregateUlid, consumer);
-    }
-
-    // A row for each failed consumer of a batch. An existing row keeps its older position.
-    #addBehind(aggregateUlid, failures, delivered, deliveredVersion) {
-        const now = Date.now();
-        const time = new Date(now).toISOString();
-
-        for (const { consumer, position, error } of failures) {
-            if (position < delivered || position >= deliveredVersion) {
-                throw new TypeError(`durable-events: the position ${position} of ${consumer} is not in the delivered batch.`);
-            }
-
-            this.ctx.storage.sql.exec(
-                `INSERT INTO behind (aggregate_ulid, consumer, position, attempts, retry_at, since, failed_at, error)
-                VALUES (?, ?, ?, 1, ?, ?, ?, ?)
-                ON CONFLICT (aggregate_ulid, consumer) DO NOTHING`,
-                aggregateUlid,
-                consumer,
-                position,
-                now + retryDelay(1),
-                time,
-                time,
-                error === undefined ? null : errorText(error),
-            );
-        }
-    }
-
-    // The delivery cursor of an aggregate: all consumers that are not behind have the events up to this version.
-    #cursor(aggregateUlid) {
-        return this.#delivery(aggregateUlid)?.delivered ?? lastVersion(this.ctx.storage.sql, aggregateUlid);
-    }
-
-    #sharedLeaseActive(aggregateUlid, now) {
-        const row = this.#delivery(aggregateUlid);
-        return row !== undefined && row.lease !== null && row.lease_until > now;
-    }
-
-    // The tokens of the active leases of a forgotten aggregate. Deletes the rows of the catch-ups that do not run.
-    #activeLeases(aggregateUlid, deliveryLease) {
-        const now = Date.now();
-        const sql = this.ctx.storage.sql;
-        const leases = sql.exec(
-            'SELECT lease FROM behind WHERE aggregate_ulid = ? AND lease IS NOT NULL AND lease_until > ?',
-            aggregateUlid,
-            now,
-        ).toArray().map((row) => row.lease);
-
-        sql.exec('DELETE FROM behind WHERE aggregate_ulid = ? AND (lease IS NULL OR lease_until <= ?)', aggregateUlid, now);
-
-        return deliveryLease === null ? leases : [deliveryLease, ...leases];
-    }
-
-    // One page of events after a version, up to and including a last version.
-    #rowsBetween(aggregateUlid, afterVersion, untilVersion) {
+    // One page of events after a version.
+    #rowsAfter(aggregateUlid, afterVersion) {
         return page(this.ctx.storage.sql.exec(
-            `SELECT ${COLUMNS} FROM events WHERE aggregate_ulid = ? AND version > ? AND version <= ? ORDER BY version LIMIT ?`,
+            `SELECT ${COLUMNS} FROM events WHERE aggregate_ulid = ? AND version > ? ORDER BY version LIMIT ?`,
             aggregateUlid,
             afterVersion,
-            untilVersion,
             DELIVERY_PAGE + 1,
         ), DELIVERY_PAGE).rows;
     }
@@ -943,7 +575,7 @@ export class EventStore extends DurableObject {
         return this.ctx.storage.sql.exec('SELECT 1 FROM forgotten WHERE aggregate_ulid = ?', aggregateUlid).toArray().length > 0;
     }
 
-    // Makes the four tables in one transaction if create is true. Returns false if there is no events table.
+    // Makes the three tables in one transaction if create is true. Returns false if there is no events table.
     #tables(create) {
         if (this.#ready) {
             return true;
@@ -960,7 +592,6 @@ export class EventStore extends DurableObject {
                 sql.exec(EVENTS_TABLE);
                 sql.exec(DELIVERIES_TABLE);
                 sql.exec(FORGOTTEN_TABLE);
-                sql.exec(BEHIND_TABLE);
             });
         }
 
@@ -1023,7 +654,7 @@ function checkBatch(expectedVersion, events) {
     }
 }
 
-// The report of ack(): the consumers that failed in the batch, and the error of a stopped delivery.
+// The report of ack(): the error of a stopped delivery.
 function checkReport(report) {
     if (report === undefined || report === null) {
         return;
@@ -1031,22 +662,6 @@ function checkReport(report) {
 
     if (typeof report !== 'object') {
         throw new TypeError('durable-events: the report of ack() must be an object.');
-    }
-
-    if (report.behind !== undefined) {
-        if (!Array.isArray(report.behind)) {
-            throw new TypeError('durable-events: report.behind of ack() must be an array.');
-        }
-
-        for (const item of report.behind) {
-            if (typeof item?.consumer !== 'string' || item.consumer === '' || !Number.isInteger(item.position) || item.position < 0) {
-                throw new TypeError('durable-events: each item of report.behind needs a consumer name and a position.');
-            }
-
-            if (item.error !== undefined) {
-                checkError(item.error);
-            }
-        }
     }
 
     if (report.error !== undefined) {
@@ -1063,10 +678,6 @@ function checkError(error) {
 // The stored form of an error: JSON with the name and a short message, without a stack.
 function errorText({ name, message }) {
     return JSON.stringify({ name: name.slice(0, 100), message: message.slice(0, MAX_ERROR_LENGTH) });
-}
-
-function retryDelay(attempts) {
-    return Math.min(RETRY_MS * 2 ** (attempts - 1), MAX_RETRY_MS);
 }
 
 function checkLimit(limit) {

@@ -1,15 +1,19 @@
 import { env } from 'cloudflare:workers';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { ConcurrencyError, ConsumerError, DurableEventsError, EventConsumer, redeliver, replay, setupDurableEvents, ulid } from '../src/index.js';
+import { ConcurrencyError, ConsumerError, DurableEventsError, EventConsumer, listBehind, redeliver, replay, setupDurableEvents, skip, ulid } from '../src/index.js';
 import NoteAggregateRoot from './fixtures/aggregates/NoteAggregateRoot.js';
+import TaskListAggregateRoot from './fixtures/aggregates/TaskListAggregateRoot.js';
 import UserAggregateRoot from './fixtures/aggregates/UserAggregateRoot.js';
 import UserCreated from './fixtures/events/UserCreated.js';
-import { deliveryRows, entry, expireLeases, faultyBinding, storedEvent } from './helpers.js';
+import { deliveryRows, entry, expireLeases, faultyBinding, settle, storedEvent } from './helpers.js';
 
 const events = import.meta.glob('./fixtures/events/*.js', { eager: true, import: 'default' });
 
 // What the consumers got, as 'Consumer Type@version'.
 let seen = [];
+
+// The consumers of consumer() that fail while their name is in this set.
+const down = new Set();
 
 class Projection extends EventConsumer {
     handle(event) {
@@ -23,6 +27,7 @@ class FlakyUserAggregateRoot extends UserAggregateRoot {
 
 beforeEach(() => {
     seen = [];
+    down.clear();
     setupDurableEvents({ events, consumers: [Projection] });
 });
 
@@ -55,8 +60,8 @@ describe('A reactor that makes a new aggregate (README: Retries and duplicates)'
                     }
                 }
 
-                // The reactor stops after its save(), for example because the Worker stops. It is the only
-                // consumer, thus the delivery stops, and the next delivery gives UserCreated again.
+                // The reactor stops after its save(), for example because the Worker stops. Thus the delivery
+                // stops, and the next delivery gives UserCreated again.
                 if (failing) {
                     throw new Error('The reactor stopped after its save().');
                 }
@@ -333,7 +338,7 @@ describe('forget() during a delivery', () => {
         expect(log).toEqual([]);
 
         // The other request ends its delivery round. Its ack() finds the aggregate forgotten.
-        expect(await store.ack(userUlid, 'other-request', 1)).toEqual({ owned: false, rows: [], behind: [], due: [] });
+        expect(await store.ack(userUlid, 'other-request', 1)).toEqual({ owned: false, rows: [] });
         expect(await forgetting).toBe(1);
         expect(log).toEqual(['forget']);
         expect((await deliveryRows('global')).filter((row) => row.aggregate_ulid === userUlid)).toEqual([]);
@@ -454,7 +459,7 @@ describe('Recovery', () => {
 });
 
 describe('Consumer errors', () => {
-    it('stop only the failed consumer, and its catch-up gives it the missing events', async () => {
+    it('stop the delivery for all consumers just before the failed event, and give the events again to all consumers after the repair', async () => {
         let failing = true;
         const first = [];
 
@@ -480,20 +485,22 @@ describe('Consumer errors', () => {
 
         expect(error).toBeInstanceOf(ConsumerError);
         expect(error.consumer).toBe('FlakyProjection');
-        expect(error.undelivered).toEqual([]);
+        expect(error.undelivered.map((meta) => meta.version)).toEqual([1]);
         expect(seen).toEqual([]);
         expect(first).toEqual(['UserCreated@1']);
 
-        // The failed consumer waits for its retry time. The next save() leaves it out.
-        failing = false;
-        await user.markActive().save();
+        // The next save() starts again at the failed event. The consumer still fails, thus the delivery stops again.
+        const again = await user.markActive().save().catch((caught) => caught);
+        expect(again).toBeInstanceOf(ConsumerError);
+        expect(again.undelivered.map((meta) => meta.version)).toEqual([1, 2]);
         expect(seen).toEqual([]);
-        expect(first).toEqual(['UserCreated@1', 'UserMarkedActive@2']);
+        expect(first).toEqual(['UserCreated@1', 'UserCreated@1', 'UserMarkedActive@2']);
 
-        // The catch-up gives only the failed consumer its events, in order. The first consumer gets nothing again.
+        // After the repair, redeliver() gives the events from the failed event to all consumers again, in order.
+        failing = false;
         expect(await UserAggregateRoot.redeliver(user.ulid)).toBe(2);
         expect(seen).toEqual(['FlakyProjection UserCreated@1', 'FlakyProjection UserMarkedActive@2']);
-        expect(first).toEqual(['UserCreated@1', 'UserMarkedActive@2']);
+        expect(first).toEqual(['UserCreated@1', 'UserCreated@1', 'UserMarkedActive@2', 'UserCreated@1', 'UserMarkedActive@2']);
         expect(await UserAggregateRoot.redeliver(user.ulid)).toBe(0);
     });
 
@@ -520,6 +527,147 @@ describe('Consumer errors', () => {
         failing = false;
         await user.markActive().save();
         expect(seen).toEqual(['OnlyProjection UserCreated@1', 'OnlyProjection UserMarkedActive@2']);
+    });
+});
+
+describe('Stopped deliveries', () => {
+    const Listing = consumer('Listing');
+    const Search = consumer('Search');
+
+    beforeEach(() => {
+        setupDurableEvents({ events, consumers: [Listing, Search] });
+    });
+
+    it('lists a stopped delivery with the failed event and the error, without payloads', async () => {
+        const store = `stopped-${ulid()}`;
+        down.add('Search');
+        const user = UserAggregateRoot.store(store).start();
+        await user.create('otar@example.com', 'hash').save().catch(() => {});
+
+        const { rows, next } = await listBehind({ store });
+        const sequence = (await env.EVENT_STORE.getByName(store).readAll(0, 10)).rows[0].sequence;
+
+        expect(next).toBe(null);
+        expect(rows).toEqual([{
+            aggregateUlid: user.ulid,
+            aggregateType: 'UserAggregateRoot',
+            position: 0,
+            failedVersion: 1,
+            eventUlid: expect.any(String),
+            type: 'UserCreated',
+            sequence,
+            failedAt: expect.any(String),
+            error: { name: 'Error', message: 'Search: Search is down.' },
+        }]);
+        expect(JSON.stringify(rows)).not.toContain('otar@example.com');
+    });
+
+    it('lists the stopped deliveries in the order of the aggregate ULID, and pages with next', async () => {
+        const store = `stopped-${ulid()}`;
+        down.add('Listing');
+        const first = UserAggregateRoot.store(store).start();
+        await first.create('a@example.com', 'hash').save().catch(() => {});
+        down.delete('Listing');
+        down.add('Search');
+        const second = UserAggregateRoot.store(store).start();
+        await second.create('b@example.com', 'hash').save().catch(() => {});
+
+        const messages = { [first.ulid]: 'Listing: Listing is down.', [second.ulid]: 'Search: Search is down.' };
+        const [low, high] = [first.ulid, second.ulid].sort();
+
+        const page1 = await listBehind({ store, limit: 1 });
+        expect(page1.rows).toMatchObject([{ aggregateUlid: low, failedVersion: 1, error: { name: 'Error', message: messages[low] } }]);
+        expect(page1.next).toBe(low);
+
+        const page2 = await listBehind({ store, limit: 1, after: page1.next });
+        expect(page2.rows).toMatchObject([{ aggregateUlid: high, failedVersion: 1, error: { name: 'Error', message: messages[high] } }]);
+        expect(page2.next).toBe(null);
+
+        await expect(listBehind({ store, after: 'not a cursor' })).rejects.toMatchObject({ code: 'USAGE' });
+    });
+
+    it('skips the failed event of a stopped delivery for all consumers', async () => {
+        const store = `stopped-${ulid()}`;
+        down.add('Listing');
+        down.add('Search');
+        const user = UserAggregateRoot.store(store).start();
+        await user.create('otar@example.com', 'hash').markActive().save().catch(() => {});
+        down.clear();
+
+        await expect(skip({ store, aggregateUlid: user.ulid, version: 2 })).rejects.toMatchObject({ code: 'USAGE' });
+
+        // A delivery lease of another token blocks the skip.
+        expect(await env.EVENT_STORE.getByName(store).claim(user.ulid, 'other')).toMatchObject({ claimed: true });
+        expect(await skip({ store, aggregateUlid: user.ulid, version: 1 })).toEqual({ skipped: false, position: 0, busy: true });
+        await expireLeases(store);
+
+        expect(await skip({ store, aggregateUlid: user.ulid, version: 1 })).toEqual({ skipped: true, position: 1 });
+
+        // A retry after a lost response.
+        expect(await skip({ store, aggregateUlid: user.ulid, version: 1 })).toEqual({ skipped: false, position: 1 });
+
+        expect(await UserAggregateRoot.store(store).redeliver(user.ulid)).toBe(1);
+        expect(seen).toEqual(['Listing UserMarkedActive@2', 'Search UserMarkedActive@2']);
+    });
+
+    it('rejects options of skip() that are not valid', async () => {
+        await expect(skip({ aggregateUlid: 'x', version: 1 })).rejects.toMatchObject({ code: 'INVALID_ULID' });
+        await expect(skip({ aggregateUlid: ulid(), version: 0 })).rejects.toMatchObject({ code: 'USAGE' });
+        expect(await skip({ store: `stopped-${ulid()}`, aggregateUlid: ulid(), version: 1 })).toEqual({ skipped: false, position: null });
+    });
+
+    it('rejects a report of ack() that is not valid', async () => {
+        const store = env.EVENT_STORE.getByName(`stopped-${ulid()}`);
+
+        for (const report of ['x', { error: 'x' }]) {
+            await expect(settle(() => store.ack(ulid(), 't', 1, false, report))).rejects.toThrow(TypeError);
+        }
+    });
+
+    it('make redeliver() of the wrong class change nothing', async () => {
+        const store = `stopped-${ulid()}`;
+        down.add('Search');
+        const user = UserAggregateRoot.store(store).start();
+        await user.create('otar@example.com', 'hash').save().catch(() => {});
+        const before = await deliveryRows(store);
+
+        await expect(TaskListAggregateRoot.store(store).redeliver(user.ulid)).rejects.toMatchObject({ code: 'AGGREGATE_TYPE_MISMATCH' });
+        expect(await deliveryRows(store)).toEqual(before);
+    });
+
+    it('move the cursor of a stopped delivery to just before the first failed event', async () => {
+        const store = `stopped-${ulid()}`;
+        const ListingAt2 = consumer('ListingAt2', new Set([2]));
+        const SearchAt3 = consumer('SearchAt3', new Set([3]));
+        setupDurableEvents({ events, consumers: [ListingAt2, SearchAt3] });
+
+        const listUlid = await backlog(store, 3);
+        const { errors } = await redeliver({ store });
+
+        // Both consumers failed: the delivery stops at version 2, the first failed event.
+        expect(errors[0].error.undelivered.map((meta) => meta.version)).toEqual([2, 3]);
+        expect(await deliveryRows(store)).toMatchObject([{ aggregate_ulid: listUlid, delivered: 1 }]);
+        expect((await listBehind({ store })).rows).toMatchObject([{ failedVersion: 2, type: 'TaskAdded' }]);
+    });
+
+    it('stop a delivery just before an event that cannot load, and let skip() skip exactly that event', async () => {
+        const store = `stopped-${ulid()}`;
+        const instance = env.EVENT_STORE.getByName(store);
+        const listUlid = await backlog(store, 1);
+        await instance.append('TaskListAggregateRoot', listUlid, 1, [storedEvent(2, 'NoSuchEvent', {})]);
+        await instance.append('TaskListAggregateRoot', listUlid, 2, [storedEvent(3, 'TaskAdded', { name: 't3', priority: 'low' }, 3)]);
+        await expireLeases(store);
+
+        const { errors } = await redeliver({ store });
+        expect(errors[0].error.code).toBe('UNKNOWN_EVENT');
+        expect(seen).toEqual(['Listing TaskAdded@1', 'Search TaskAdded@1']);
+
+        const [row] = (await listBehind({ store })).rows;
+        expect(row).toMatchObject({ failedVersion: 2, type: 'NoSuchEvent' });
+
+        expect(await skip({ store, aggregateUlid: listUlid, version: 2 })).toEqual({ skipped: true, position: 2 });
+        expect(await TaskListAggregateRoot.store(store).redeliver(listUlid)).toBe(1);
+        expect(seen).toEqual(['Listing TaskAdded@1', 'Search TaskAdded@1', 'Listing TaskAdded@3', 'Search TaskAdded@3']);
     });
 });
 
@@ -611,3 +759,27 @@ describe('handleAll()', () => {
         expect(seen).toEqual(['Projection UserCreated@1', 'Projection UserMarkedActive@2']);
     });
 });
+
+// A consumer that fails while its name is in down, or for one version in failVersions.
+function consumer(name, failVersions = new Set()) {
+    return {
+        [name]: class extends EventConsumer {
+            handle(event) {
+                if (down.has(name) || failVersions.has(event.meta.version)) {
+                    throw new Error(`${name} is down.`);
+                }
+
+                seen.push(entry(this, event));
+            }
+        },
+    }[name];
+}
+
+// Appends a backlog of TaskAdded events that a stopped call holds, as after a crash. Returns the ULID.
+async function backlog(store, count, from = 1) {
+    const listUlid = ulid();
+    const added = Array.from({ length: count }, (_, index) => storedEvent(from + index, 'TaskAdded', { name: `t${from + index}`, priority: 'low' }, 3));
+    await env.EVENT_STORE.getByName(store).append('TaskListAggregateRoot', listUlid, from - 1, added, { token: 'stopped' });
+    await expireLeases(store);
+    return listUlid;
+}

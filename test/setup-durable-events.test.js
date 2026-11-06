@@ -159,14 +159,11 @@ describe('Renamed events without a Vite glob', () => {
 describe('Order of the consumers', () => {
     it('follows the sorted paths of a glob, not the order of its keys', async () => {
         const order = [];
-        // A class with the label as its name: the event store keeps the name of a consumer.
-        const make = (label) => ({
-            [label]: class extends EventConsumer {
-                handle() {
-                    order.push(label);
-                }
-            },
-        })[label];
+        const make = (label) => class extends EventConsumer {
+            handle() {
+                order.push(label);
+            }
+        };
 
         // Keys in reverse order. Capital letters sort before small letters.
         const consumers = {

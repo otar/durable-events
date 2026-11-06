@@ -2,8 +2,8 @@
  * Base class for consumers. After save() stores new events, the library gives them to each
  * consumer: in version order for each aggregate, and at least one time.
  *
- * If a consumer fails, the other consumers continue. The failed consumer gets the missing events of that
- * aggregate later, in version order, in a catch-up.
+ * If a consumer fails, the delivery of the aggregate stops just before the failed event. The next save() of the
+ * aggregate or redeliver() gives the events from that event again to all consumers.
  *
  * A consumer can also have the method handleAll(events). Then the library calls handleAll()
  * one time for each group of events, not handle() for each event. Use it for a batch, for example env.DB.batch().

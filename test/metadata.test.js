@@ -19,8 +19,8 @@ class Recorder extends EventConsumer {
     }
 }
 
-// Fails while failing is true, then records. As the only consumer, its failure stops the delivery,
-// thus the next delivery gives the events again.
+// Fails while failing is true, then records. Its failure stops the delivery, thus the next delivery
+// gives the events again.
 class FlakyRecorder extends EventConsumer {
     handle(event) {
         if (failing) {
