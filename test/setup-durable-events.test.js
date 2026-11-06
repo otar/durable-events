@@ -248,6 +248,15 @@ describe('Event store location', () => {
             expect(() => setupDurableEvents({ events: fixtureEvents, jurisdiction: value })).toThrow('"jurisdiction" must be a string');
         }
     });
+
+    it('gives USAGE for a binding that does not exist', async () => {
+        setupDurableEvents({ events: fixtureEvents, binding: 'NO_SUCH_BINDING' });
+
+        await expect(NoteAggregateRoot.load(ulid())).rejects.toMatchObject({
+            code: 'USAGE',
+            message: 'durable-events: there is no Durable Object binding NO_SUCH_BINDING. Add it to the Wrangler configuration.',
+        });
+    });
 });
 
 describe('The store option', () => {
