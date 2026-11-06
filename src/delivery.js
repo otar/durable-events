@@ -139,18 +139,6 @@ function stopError(batch, failures, failed) {
 }
 
 /**
- * Delivers the events of one aggregate that not all consumers got. Returns the number of delivered events.
- * Returns 0 if there is nothing to deliver, or if another call delivers the events now.
- * With aggregateTypes, the stored aggregate type must be one of these names.
- */
-export async function redeliverAggregate(locator, aggregateType, aggregateUlid, aggregateTypes) {
-    requireConsumers('redeliver');
-
-    const { count } = await redeliverShared(locator, aggregateType, aggregateUlid, aggregateTypes);
-    return count;
-}
-
-/**
  * For AggregateRoot.redeliver(ulid): delivers the stopped delivery of one aggregate, then catches up each
  * consumer that was behind, without the wait after a failure. Throws the first error after all of them ran.
  */
@@ -330,7 +318,8 @@ export async function redeliver(options = {}) {
     if (names === null) {
         for (const { aggregateUlid, aggregateType } of await callStore(locator, 'undelivered', limit)) {
             try {
-                result.events += await redeliverAggregate(locator, aggregateType, aggregateUlid);
+                const { count } = await redeliverShared(locator, aggregateType, aggregateUlid);
+                result.events += count;
                 result.aggregates++;
             } catch (error) {
                 result.errors.push({ aggregateUlid, consumer: null, error });
