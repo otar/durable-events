@@ -4,6 +4,44 @@ This file lists the changes of each version. The format follows [Keep a Changelo
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking**: If a consumer fails, the delivery of the aggregate stops for all consumers just before the earliest failed event. In each round, all consumers get the batch, and each consumer stops at its own failed event. The lease is free at once. The event store records the error in the columns `error` and `failed_at` of the table `deliveries`.
+- **Breaking**: The next `save()` of the aggregate, `AggregateRoot.redeliver(ulid)`, or the cron `redeliver()` gives the events from the failed event again to all consumers, in order. The consumers that did not fail get these events again, because the delivery is at least once.
+- **Breaking**: `ConsumerError.undelivered` has the events from the failed event. It is not empty after a failed delivery. `ConsumerError.consumer` is the consumer of the earliest failed event.
+- **Breaking**: `redeliver(options)` takes only the options `store`, `binding`, and `limit`. It delivers the stopped deliveries, the oldest first, up to `limit`. Each item of `errors` has `aggregateUlid` and `error`, and no `consumer`.
+- **Breaking**: `listBehind(options)` takes only the options `store`, `binding`, `limit`, and `after`. It lists only stopped deliveries, in the order of the aggregate ULID. Each row has `aggregateUlid`, `aggregateType`, `position`, `failedVersion`, `eventUlid`, `type`, `sequence`, `failedAt`, and `error`. `next` is the aggregate ULID of the last row, or `null`.
+- **Breaking**: `skip(options)` takes only the options `store`, `binding`, `aggregateUlid`, and `version`. It skips the failed event of a stopped delivery for all consumers.
+- **Breaking**: `replay()` takes only the options `consumers`, `store`, `binding`, `after`, and `limit`. An unknown option throws an error with the code `USAGE`. `replay()` still returns `lastSequence`, `events`, and `done`, and it still ends after a read that finds no rows.
+- **Breaking**: The RPC method `readAll(afterSequence, limit)` of the event store takes no filter. It returns `{ rows, complete }`, without `scannedTo`.
+- **Breaking**: `ConsumerError.resumeAfter` and `ConsumerError.sequence` come only from `replay()`.
+- **Breaking**: The RPC methods `append()`, `ack()`, and `claim()` of the event store return no `behind` and no `due`. `ack()` takes a report with only `error`. `listBehind(limit, after)` and `skip(aggregateUlid, version)` have the new arguments. `forget()` and `activeLeases()` return the token of the delivery that runs now: zero or one item.
+- `setupDurableEvents()` does not require a class name for each consumer, and it does not require unique class names. Error messages name a consumer by its class name. Thus unique class names make the messages clearer.
+- The event store makes three tables: `events`, `deliveries`, and `forgotten`. Old databases keep the tables `rebuilds` and `behind`, and nothing reads them. The first `save()` in a new event store instance writes 7 rows for the tables. Version 0.4.0 wrote 11 rows.
+
+### Removed
+
+- **Breaking**: `rebuild()`, and the types `RebuildOptions` and `RebuildResult`. The consumer method `reset({ store })` is removed too, and the library never calls it. `replay()` does not throw the error for a consumer that a rebuild pauses.
+- **Breaking**: `rebuilding` in the result of `stats()` and in the result of `readAll()` of the event store.
+- **Breaking**: The RPC methods `startRebuild()`, `rebuildClaim()`, `rebuildAck()`, and `rebuildSkip()` of the event store.
+- **Breaking**: The `replay()` filters `types`, `aggregateUlid`, `until`, `createdFrom`, and `createdBefore`. The scan window of 10,000 sequence numbers is removed too.
+- **Breaking**: The catch-up for each consumer. The event store does not make the table `behind`, and it has no retry wait (1 minute, doubled, up to 1 hour).
+- **Breaking**: The option `consumers` of `redeliver()`, and the option `consumer` of `listBehind()` and `skip()`. A call with these options throws an error with the code `USAGE`.
+- **Breaking**: The row fields `consumer`, `attempts`, `retryAt`, and `since` of `listBehind()`.
+- **Breaking**: `stats().behind` and `stats().oldestBehindSince`.
+- **Breaking**: The RPC methods `claimBehind()`, `ackBehind()`, and `dueBehind()` of the event store.
+- The errors for the fields `static independent` and `static defaultStore` of version 0.3. Version 0.4.0 added these errors. The library ignores these fields now, also an inherited `static defaultStore`. A class with `static defaultStore = 'per-aggregate'` uses the default event store instance, without a warning.
+
+### Upgrade from 0.4 to 0.5
+
+1. Finish each running rebuild before the upgrade. Otherwise, run `replay()` for its consumer after the upgrade. A rebuild that runs during the upgrade cannot finish, and its consumer misses the events of the pause.
+2. Before the upgrade, call `redeliver({ consumers })` of version 0.4 until `stats().behind` is 0. This gives each consumer that is behind its missing events.
+3. If a consumer was behind at the upgrade, run `replay()` for this consumer. After the upgrade, the library does not give it the missing events.
+4. Remove each call to `rebuild()`. The library does not call the method `reset()` of a consumer.
+5. Remove the removed options from your calls: the `replay()` filters, `consumers` of `redeliver()`, and `consumer` of `listBehind()` and `skip()`. These calls throw an error with the code `USAGE`.
+6. Change the alerts that use `stats().behind`, `stats().oldestBehindSince`, or `stats().rebuilding`. Use `stats().stoppedDeliveries`.
+7. Do not use a `next` value of `listBehind()` from version 0.4. It is not valid. Start the list again without `after`.
+
 ## [0.4.0] - 2026-11-05
 
 ### Added
