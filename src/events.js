@@ -1,4 +1,4 @@
-import { DurableEventsError } from './errors.js';
+import { DurableEventsError, usage } from './errors.js';
 
 // Cloudflare allows 2 MB for one SQLite row. Local workerd does not apply this
 // limit, thus the library checks it. The rest of the row needs some room.
@@ -297,8 +297,4 @@ function deepFreeze(root) {
     }
 
     return root;
-}
-
-function usage(message, options) {
-    return new DurableEventsError('USAGE', `durable-events: ${message}`, options);
 }

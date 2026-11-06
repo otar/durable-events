@@ -1,5 +1,5 @@
 import { config, eventClass } from './config.js';
-import { ConsumerError, DurableEventsError, metaOf, textOf } from './errors.js';
+import { ConsumerError, DurableEventsError, hide, metaOf, mismatchError, textOf, usage } from './errors.js';
 import { EventConsumer } from './event-consumer.js';
 import { rebuild } from './events.js';
 import { callStore } from './store.js';
@@ -607,10 +607,7 @@ async function rebuildRows(rows, store, aggregateType = null, aggregateUlid = nu
 
     for (const row of rows) {
         if (aggregateTypes && !aggregateTypes.includes(row.aggregate_type)) {
-            throw new DurableEventsError(
-                'AGGREGATE_TYPE_MISMATCH',
-                `durable-events: ${aggregateUlid} belongs to ${row.aggregate_type}, not to ${aggregateType}.`,
-            );
+            throw mismatchError(aggregateUlid, row.aggregate_type, aggregateType);
         }
 
         events.push(rebuild(await eventClass(row.type), row, aggregateType ?? row.aggregate_type, aggregateUlid ?? row.aggregate_ulid, store));
@@ -695,15 +692,6 @@ async function loadRows(rows, store, aggregateType = null, aggregateUlid = null,
     return { events, error: null };
 }
 
-function mismatchError(aggregateUlid, storedType, aggregateType) {
-    return new DurableEventsError('AGGREGATE_TYPE_MISMATCH', `durable-events: ${aggregateUlid} belongs to ${storedType}, not to ${aggregateType}.`);
-}
-
-// Adds a property that loggers do not copy: they copy only the enumerable properties.
-function hide(target, key, value) {
-    return Object.defineProperty(target, key, { value, writable: true, configurable: true, enumerable: false });
-}
-
 // An error as the event store keeps it: a name and a message, without a stack or a payload.
 // textOf(), not String(): a consumer can throw any value, also a symbol or an object without a prototype.
 function errorOf(cause, consumer = undefined) {
@@ -754,8 +742,4 @@ export function checkOptions(method, options, names) {
             throw usage(`${method}() needs "${key}" as a string that is not empty.`);
         }
     }
-}
-
-function usage(message) {
-    return new DurableEventsError('USAGE', `durable-events: ${message}`);
 }

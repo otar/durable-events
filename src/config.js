@@ -1,5 +1,5 @@
 import { EventConsumer } from './event-consumer.js';
-import { DurableEventsError } from './errors.js';
+import { DurableEventsError, usage } from './errors.js';
 import { ownList } from './events.js';
 
 export const config = {
@@ -268,8 +268,4 @@ export function checkFormerNames(someClass) {
     }
 
     return formerNames;
-}
-
-function usage(message) {
-    return new DurableEventsError('USAGE', `durable-events: ${message}`);
 }

@@ -1,5 +1,5 @@
 import { eventName } from './config.js';
-import { DurableEventsError, textOf } from './errors.js';
+import { textOf, usage } from './errors.js';
 import { NO_METADATA, addMetadata, checkPayloadSize, makeEvent, payloadOf } from './events.js';
 import { isUlid, ulid } from './ulid.js';
 
@@ -66,8 +66,4 @@ export function testEvent(event, meta = {}) {
     }
 
     return makeEvent(Object.getPrototypeOf(event), payload, values);
-}
-
-function usage(message) {
-    return new DurableEventsError('USAGE', `durable-events: ${message}`);
 }
