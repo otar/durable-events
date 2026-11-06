@@ -57,26 +57,6 @@ const FORGOTTEN_TABLE = `
     ) WITHOUT ROWID
 `;
 
-// One row for each consumer that a rebuild pauses. The live deliveries leave the consumer out, and the rebuild
-// gives it all events in the order of storage. phase: 'pausing' (wait for the deliveries that got a page
-// before the pause), then 'running'. position: the consumer has the events up to this sequence number.
-// pending_forget: the aggregates that forget() erased during a page, as JSON. rebuild() calls forget() of the
-// consumer again for them, and the rebuild does not end while the list is not empty.
-const REBUILDS_TABLE = `
-    CREATE TABLE IF NOT EXISTS rebuilds (
-        consumer        TEXT    PRIMARY KEY,
-        phase           TEXT    NOT NULL,
-        started_at      INTEGER NOT NULL,
-        position        INTEGER NOT NULL,
-        reset           INTEGER NOT NULL,
-        lease           TEXT,
-        lease_until     INTEGER NOT NULL DEFAULT 0,
-        failed_sequence INTEGER,
-        error           TEXT,
-        pending_forget  TEXT
-    ) WITHOUT ROWID
-`;
-
 const COLUMNS = 'event_ulid, aggregate_type, version, type, schema_version, payload, created_at, metadata';
 
 // One RPC result can have a maximum of 32 MiB. A page stays far below it.
@@ -98,13 +78,6 @@ const MAX_RETRY_MS = 3_600_000;
 
 // A stored error message has at most this number of characters.
 const MAX_ERROR_LENGTH = 500;
-
-// A rebuild waits this time after the pause starts. Then each delivery that got a page before the pause has
-// ended or lost its lease.
-const PAUSE_MS = LEASE_MS + 5_000;
-
-// The maximum number of events in one page of a rebuild.
-const REBUILD_PAGE = 1000;
 
 /**
  * The Durable Object that keeps the events. Export it from your Worker entry.
@@ -359,7 +332,7 @@ export class EventStore extends DurableObject {
                 return { claimed: false, rows: [] };
             }
 
-            if (leased || this.#isPaused(consumer)) {
+            if (leased) {
                 return { claimed: false, busy: true, rows: [] };
             }
 
@@ -446,21 +419,6 @@ export class EventStore extends DurableObject {
                 return { owned: true, rows: [] };
             }
 
-            // A rebuild pauses the consumer: the catch-up gets no next page, and the lease is free. Thus no page of
-            // this catch-up reaches the consumer after the wait of the rebuild.
-            if (this.#isPaused(consumer)) {
-                sql.exec(
-                    `UPDATE behind SET position = ?, error = CASE WHEN ? THEN NULL ELSE error END, lease = NULL, lease_until = 0
-                    WHERE aggregate_ulid = ? AND consumer = ?`,
-                    newPosition,
-                    moved ? 1 : 0,
-                    aggregateUlid,
-                    consumer,
-                );
-
-                return { owned: true, rows: [] };
-            }
-
             const cursor = this.#cursor(aggregateUlid);
 
             if (newPosition >= cursor) {
@@ -534,7 +492,6 @@ export class EventStore extends DurableObject {
                     AND (? OR b.retry_at <= ?)
                     AND (b.lease IS NULL OR b.lease_until <= ?)
                     AND NOT EXISTS (SELECT 1 FROM forgotten f WHERE f.aggregate_ulid = b.aggregate_ulid)
-                    AND NOT EXISTS (SELECT 1 FROM rebuilds r WHERE r.consumer = b.consumer)
             )
             WHERE n <= ?
             ORDER BY retryAt, aggregateUlid, consumer`,
@@ -732,7 +689,7 @@ export class EventStore extends DurableObject {
         checkLimit(limit);
 
         if (!this.#tables(false)) {
-            return { rows: [], complete: true, scannedTo: afterSequence, rebuilding: [] };
+            return { rows: [], complete: true, scannedTo: afterSequence };
         }
 
         if (filter === undefined) {
@@ -745,10 +702,10 @@ export class EventStore extends DurableObject {
                 limit + 1,
             ), limit);
 
-            return { ...result, scannedTo: result.rows.at(-1)?.sequence ?? afterSequence, rebuilding: this.#rebuilding() };
+            return { ...result, scannedTo: result.rows.at(-1)?.sequence ?? afterSequence };
         }
 
-        return { ...this.#readFiltered(afterSequence, limit, checkFilter(filter)), rebuilding: this.#rebuilding() };
+        return this.#readFiltered(afterSequence, limit, checkFilter(filter));
     }
 
     /**
@@ -788,225 +745,6 @@ export class EventStore extends DurableObject {
     }
 
     /**
-     * Starts the rebuild of a consumer: the live deliveries of this instance leave it out from now on.
-     * With reset, the rebuild calls reset() of the consumer before the first event. A second call for a
-     * rebuild that runs changes nothing.
-     */
-    startRebuild(consumer, reset = false) {
-        checkName(consumer);
-        this.#tables(true);
-
-        return this.ctx.storage.transactionSync(() => {
-            const row = this.#rebuild(consumer);
-
-            if (row) {
-                return { started: false, phase: row.phase, position: row.position };
-            }
-
-            const now = Date.now();
-            this.ctx.storage.sql.exec(
-                'INSERT INTO rebuilds (consumer, phase, started_at, position, reset) VALUES (?, ?, ?, 0, ?)',
-                consumer,
-                'pausing',
-                now,
-                reset ? 1 : 0,
-            );
-
-            return { started: true, phase: 'pausing', position: 0, readyAt: now + PAUSE_MS };
-        });
-    }
-
-    /**
-     * Takes the lease of a rebuild. In phase 'pausing', after the wait, the caller runs reset() if the result
-     * has reset: true, and then calls rebuildAck(). In phase 'running', the result has the next page.
-     * finished: no event is left, and the pause is over.
-     */
-    rebuildClaim(consumer, token, limit = REBUILD_PAGE) {
-        checkName(consumer);
-        checkLimit(limit);
-
-        if (!this.#tables(false)) {
-            return { claimed: false, missing: true, rows: [] };
-        }
-
-        return this.ctx.storage.transactionSync(() => {
-            const row = this.#rebuild(consumer);
-            const now = Date.now();
-
-            if (!row) {
-                return { claimed: false, missing: true, rows: [] };
-            }
-
-            if (row.lease !== null && row.lease_until > now && row.lease !== token) {
-                return { claimed: false, busy: true, position: row.position, rows: [] };
-            }
-
-            if (row.phase === 'pausing' && now < row.started_at + PAUSE_MS) {
-                return { claimed: false, waiting: true, readyAt: row.started_at + PAUSE_MS, position: row.position, rows: [] };
-            }
-
-            this.ctx.storage.sql.exec('UPDATE rebuilds SET lease = ?, lease_until = ? WHERE consumer = ?', token, now + LEASE_MS, consumer);
-
-            if (row.phase === 'pausing') {
-                return { claimed: true, phase: 'pausing', reset: row.reset === 1, position: row.position, rows: [], pendingForget: [] };
-            }
-
-            return this.#rebuildPage(consumer, row.position, limit, {
-                claimed: true,
-                phase: 'running',
-                position: row.position,
-                pendingForget: parsePending(row.pending_forget),
-            });
-        });
-    }
-
-    /**
-     * Records the progress of a rebuild: the consumer has the events up to position, after it handled them.
-     * In phase 'pausing', the first call starts phase 'running' and deletes the rows of the consumer in the
-     * table behind. With failure, the lease is free. With release, the lease is free, and there is no next page.
-     * ulids: the aggregates of the page. The ones that forget() erased go to pending_forget in the same transaction
-     * as the position. forgotDone: the aggregates of pendingForget for which the caller called forget() again.
-     * The result has pendingForget, the list that the caller must call forget() for. missing: there is no rebuild.
-     */
-    rebuildAck(consumer, token, { position, ulids = [], forgotDone = [], failure = undefined, release = false, limit = REBUILD_PAGE } = {}) {
-        checkName(consumer);
-        checkLimit(limit);
-
-        if (!Number.isInteger(position) || position < 0) {
-            throw new TypeError(`durable-events: rebuildAck() needs a position that is an integer of 0 or more, not ${position}.`);
-        }
-
-        for (const [key, list] of [['ulids', ulids], ['forgotDone', forgotDone]]) {
-            if (!Array.isArray(list) || !list.every((value) => typeof value === 'string')) {
-                throw new TypeError(`durable-events: rebuildAck() needs "${key}" as an array of aggregate ULIDs.`);
-            }
-        }
-
-        if (failure !== undefined) {
-            if (!Number.isInteger(failure?.sequence) || failure.sequence < 1) {
-                throw new TypeError('durable-events: the failure of rebuildAck() needs the sequence of the failed event.');
-            }
-
-            checkError(failure.error);
-        }
-
-        if (!this.#tables(false)) {
-            return { owned: false, missing: true, rows: [], pendingForget: [] };
-        }
-
-        const sql = this.ctx.storage.sql;
-
-        return this.ctx.storage.transactionSync(() => {
-            const row = this.#rebuild(consumer);
-            const forgotten = ulids.length === 0 ? [] : sql.exec(
-                `SELECT f.aggregate_ulid AS aggregateUlid,
-                    (SELECT e.aggregate_type FROM events e WHERE e.aggregate_ulid = f.aggregate_ulid ORDER BY e.version DESC LIMIT 1) AS aggregateType
-                FROM forgotten f WHERE f.aggregate_ulid IN (SELECT value FROM json_each(?))`,
-                JSON.stringify(ulids),
-            ).toArray();
-
-            // A retry of the last report after a lost response finds no row: the rebuild ended.
-            if (!row) {
-                return { owned: false, missing: true, rows: [], pendingForget: forgotten };
-            }
-
-            if (row.lease !== token) {
-                return { owned: false, rows: [], pendingForget: forgotten };
-            }
-
-            const newPosition = Math.max(row.position, position);
-            const pending = parsePending(row.pending_forget).filter((item) => !forgotDone.includes(item.aggregateUlid));
-
-            for (const item of forgotten) {
-                if (!pending.some((other) => other.aggregateUlid === item.aggregateUlid)) {
-                    pending.push(item);
-                }
-            }
-
-            const pendingText = pending.length === 0 ? null : JSON.stringify(pending);
-
-            // A failed reset() frees the lease and keeps phase 'pausing'. Thus the next call runs reset() again.
-            if (row.phase === 'pausing' && (failure !== undefined || release)) {
-                sql.exec('UPDATE rebuilds SET lease = NULL, lease_until = 0 WHERE consumer = ?', consumer);
-                return { owned: true, rows: [], pendingForget: pending };
-            }
-
-            if (row.phase === 'pausing') {
-                // The rebuild gives all events. Thus the positions of this consumer in the table behind end here.
-                sql.exec('DELETE FROM behind WHERE consumer = ?', consumer);
-                sql.exec("UPDATE rebuilds SET phase = 'running' WHERE consumer = ?", consumer);
-            }
-
-            if (failure !== undefined) {
-                sql.exec(
-                    `UPDATE rebuilds SET position = ?, failed_sequence = ?, error = ?, pending_forget = ?, lease = NULL, lease_until = 0
-                    WHERE consumer = ?`,
-                    newPosition,
-                    failure.sequence,
-                    errorText(failure.error),
-                    pendingText,
-                    consumer,
-                );
-
-                return { owned: true, rows: [], pendingForget: pending };
-            }
-
-            if (release) {
-                sql.exec(
-                    'UPDATE rebuilds SET position = ?, pending_forget = ?, lease = NULL, lease_until = 0 WHERE consumer = ?',
-                    newPosition,
-                    pendingText,
-                    consumer,
-                );
-
-                return { owned: true, rows: [], pendingForget: pending };
-            }
-
-            sql.exec(
-                'UPDATE rebuilds SET position = ?, failed_sequence = NULL, error = NULL, pending_forget = ?, lease_until = ? WHERE consumer = ?',
-                newPosition,
-                pendingText,
-                Date.now() + LEASE_MS,
-                consumer,
-            );
-
-            return this.#rebuildPage(consumer, newPosition, limit, { owned: true, position: newPosition, pendingForget: pending });
-        });
-    }
-
-    /**
-     * Skips the failed event of a rebuild. The sequence must be the failed sequence that the rebuild recorded.
-     */
-    rebuildSkip(consumer, sequence) {
-        checkName(consumer);
-
-        if (!this.#tables(false)) {
-            return { skipped: false };
-        }
-
-        return this.ctx.storage.transactionSync(() => {
-            const row = this.#rebuild(consumer);
-
-            // A retry after a lost response finds the event skipped already.
-            if (row && row.failed_sequence === null && row.position >= sequence) {
-                return { skipped: true };
-            }
-
-            if (!row || row.failed_sequence !== sequence || (row.lease !== null && row.lease_until > Date.now())) {
-                return { skipped: false, failedSequence: row?.failed_sequence ?? null };
-            }
-
-            this.ctx.storage.sql.exec(
-                'UPDATE rebuilds SET position = ?, failed_sequence = NULL, error = NULL WHERE consumer = ?',
-                Math.max(row.position, sequence),
-                consumer,
-            );
-
-            return { skipped: true };
-        });
-    }
-
-    /**
      * Returns the size of the database in bytes, the last sequence number, the number of aggregates with events
      * to deliver, and the number of these deliveries that wait without an active lease. For a warning before
      * the instance is full (SQLITE_FULL), and for an alert about deliveries that do not continue.
@@ -1020,7 +758,6 @@ export class EventStore extends DurableObject {
             stoppedDeliveries: 0,
             behind: 0,
             oldestBehindSince: null,
-            rebuilding: [],
         };
 
         if (!this.#tables(false)) {
@@ -1045,7 +782,6 @@ export class EventStore extends DurableObject {
 
         stats.behind = behind.count;
         stats.oldestBehindSince = behind.since;
-        stats.rebuilding = this.#rebuilding();
 
         return stats;
     }
@@ -1112,17 +848,15 @@ export class EventStore extends DurableObject {
     #behindOf(aggregateUlid) {
         const now = Date.now();
         const sql = this.ctx.storage.sql;
-        const paused = sql.exec('SELECT consumer FROM rebuilds').toArray().map((row) => row.consumer);
         const rows = sql.exec(
             'SELECT consumer, retry_at, lease, lease_until FROM behind WHERE aggregate_ulid = ? ORDER BY consumer',
             aggregateUlid,
         ).toArray();
 
         return {
-            // A consumer that a rebuild pauses gets no live events. The rebuild gives them.
-            behind: [...new Set([...rows.map((row) => row.consumer), ...paused])],
+            behind: rows.map((row) => row.consumer),
             due: rows
-                .filter((row) => row.retry_at <= now && (row.lease === null || row.lease_until <= now) && !paused.includes(row.consumer))
+                .filter((row) => row.retry_at <= now && (row.lease === null || row.lease_until <= now))
                 .map((row) => row.consumer),
         };
     }
@@ -1143,46 +877,6 @@ export class EventStore extends DurableObject {
         ).toArray()[0];
 
         return stored && !aggregateTypes.includes(stored.aggregate_type) ? stored.aggregate_type : null;
-    }
-
-    #rebuild(consumer) {
-        return this.ctx.storage.sql.exec(
-            'SELECT phase, started_at, position, reset, lease, lease_until, failed_sequence, pending_forget FROM rebuilds WHERE consumer = ?',
-            consumer,
-        ).toArray()[0];
-    }
-
-    #rebuilding() {
-        return this.ctx.storage.sql.exec('SELECT consumer FROM rebuilds ORDER BY consumer').toArray().map((row) => row.consumer);
-    }
-
-    #isPaused(consumer) {
-        return this.ctx.storage.sql.exec('SELECT 1 FROM rebuilds WHERE consumer = ?', consumer).toArray().length > 0;
-    }
-
-    // The next page of a rebuild after a sequence number. Without rows, the rebuild is complete: the row goes
-    // away in this transaction, thus each later event gets its live delivery to the consumer.
-    #rebuildPage(consumer, position, limit, result) {
-        const rows = page(this.ctx.storage.sql.exec(
-            `SELECT sequence, aggregate_ulid, ${COLUMNS} FROM events e
-            WHERE sequence > ? AND NOT EXISTS (SELECT 1 FROM forgotten f WHERE f.aggregate_ulid = e.aggregate_ulid)
-            ORDER BY sequence
-            LIMIT ?`,
-            position,
-            Math.min(limit, REBUILD_PAGE) + 1,
-        ), Math.min(limit, REBUILD_PAGE)).rows;
-
-        if (rows.length === 0) {
-            // The rebuild ends only after rebuild() called forget() for each aggregate of pending_forget.
-            if (result.pendingForget.length > 0) {
-                return { ...result, rows: [] };
-            }
-
-            this.ctx.storage.sql.exec('DELETE FROM rebuilds WHERE consumer = ?', consumer);
-            return { ...result, finished: true, rows: [] };
-        }
-
-        return { ...result, rows };
     }
 
     #behindRow(aggregateUlid, consumer) {
@@ -1326,7 +1020,7 @@ export class EventStore extends DurableObject {
         return this.ctx.storage.sql.exec('SELECT 1 FROM forgotten WHERE aggregate_ulid = ?', aggregateUlid).toArray().length > 0;
     }
 
-    // Makes the five tables in one transaction if create is true. Returns false if there is no events table.
+    // Makes the four tables in one transaction if create is true. Returns false if there is no events table.
     #tables(create) {
         if (this.#ready) {
             return true;
@@ -1344,7 +1038,6 @@ export class EventStore extends DurableObject {
                 sql.exec(DELIVERIES_TABLE);
                 sql.exec(FORGOTTEN_TABLE);
                 sql.exec(BEHIND_TABLE);
-                sql.exec(REBUILDS_TABLE);
             });
         }
 
@@ -1476,16 +1169,6 @@ function checkFilter(filter) {
     }
 
     return { types, aggregateUlid, until, createdFrom, createdBefore };
-}
-
-function parsePending(text) {
-    return text === null || text === undefined ? [] : JSON.parse(text);
-}
-
-function checkName(consumer) {
-    if (typeof consumer !== 'string' || consumer === '') {
-        throw new TypeError('durable-events: a rebuild needs a consumer name.');
-    }
 }
 
 function checkLimit(limit) {

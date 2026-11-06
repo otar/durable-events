@@ -247,7 +247,7 @@ describe('readAll() with a filter', () => {
         const [firstSequence] = await sequences(name);
 
         const window = await storeStub(name).readAll(firstSequence - 1, 10, { types: ['TaskRemoved'] });
-        expect(window).toEqual({ rows: [], complete: false, scannedTo: firstSequence - 1 + 10_000, rebuilding: [] });
+        expect(window).toEqual({ rows: [], complete: false, scannedTo: firstSequence - 1 + 10_000 });
 
         // replay() continues over the windows and finds the event. lastSequence is the last examined sequence.
         const { lastSequence } = await storeStub(name).stats();

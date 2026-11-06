@@ -1,7 +1,7 @@
 import { runInDurableObject } from 'cloudflare:test';
 import { env } from 'cloudflare:workers';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { ConsumerError, EventConsumer, listBehind, rebuild, redeliver, setupDurableEvents, skip, stats, ulid } from '../src/index.js';
+import { ConsumerError, EventConsumer, listBehind, redeliver, setupDurableEvents, skip, stats, ulid } from '../src/index.js';
 import UserAggregateRoot from './fixtures/aggregates/UserAggregateRoot.js';
 import TaskListAggregateRoot from './fixtures/aggregates/TaskListAggregateRoot.js';
 import { behindRows, deliveryRows, expireLeases, expireRetries, storedEvent } from './helpers.js';
@@ -428,23 +428,6 @@ async function backlog(name, count, from = 1) {
 }
 
 describe('Review fixes', () => {
-    it('stop a catch-up at its next report when a rebuild pauses the consumer', async () => {
-        const name = newStore();
-        down.add('Search');
-        const listUlid = await backlog(name, 150);
-        await redeliver({ store: name }).catch(() => {});
-        expect(await behindRows(name)).toMatchObject([{ consumer: 'Search', position: 0 }]);
-
-        // Another request runs the catch-up of Search and has page 1. Then a rebuild of Search starts.
-        expect(await storeStub(name).claimBehind(listUlid, 'Search', 'other', true)).toMatchObject({ claimed: true });
-        setupDurableEvents({ events, consumers: [Projection, Search] });
-        await rebuild({ store: name, consumer: Search, start: true });
-
-        // The report of page 1 gets no page 2, and the lease is free.
-        expect(await storeStub(name).ackBehind(listUlid, 'Search', 'other', 100)).toEqual({ owned: true, rows: [] });
-        expect(await behindRows(name)).toMatchObject([{ consumer: 'Search', position: 100, lease: null }]);
-    });
-
     it('give each consumer its own catch-ups in a sweep, also when one consumer has many old rows', async () => {
         const name = newStore();
         const Index = consumer('Index');

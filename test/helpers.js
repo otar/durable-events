@@ -95,12 +95,3 @@ export async function expireRetries(storeName) {
         state.storage.sql.exec('UPDATE behind SET retry_at = 0');
     });
 }
-
-/**
- * Makes the wait of each rebuild of an event store instance past, as 65 seconds later.
- */
-export async function expirePauses(storeName) {
-    await runInDurableObject(env.EVENT_STORE.getByName(storeName), (instance, state) => {
-        state.storage.sql.exec('UPDATE rebuilds SET started_at = 0');
-    });
-}

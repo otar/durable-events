@@ -431,179 +431,6 @@ export async function skip(options = {}) {
 }
 
 /**
- * Makes the read model of one consumer again, from all events of one event store instance. start: true pauses
- * the live deliveries of the consumer in this instance. After 65 seconds, the next call runs reset() of the
- * consumer (with reset: true) and gives all events in the order of storage. Each later call continues. When no
- * event is left, the pause ends in the same transaction as the last read. Returns { done, events, lastSequence }.
- */
-export async function rebuild(options = {}) {
-    checkOptions('rebuild', options, ['consumer', 'start', 'reset', 'skip', 'limit', 'store', 'binding']);
-    const { consumer: Consumer, start = false, reset = false, skip: skipSequence, limit = 500, store = config.store, binding = config.binding } = options;
-    const instance = config.consumers.find((consumer) => consumer.constructor === Consumer);
-
-    if (!instance) {
-        throw usage('rebuild() needs "consumer" as a consumer class of setupDurableEvents().');
-    }
-
-    if (Consumer.replay === false) {
-        throw usage(`${Consumer.name} has static replay = false, thus rebuild() does not run it.`);
-    }
-
-    if (reset && !start) {
-        throw usage('rebuild() accepts reset: true only together with start: true.');
-    }
-
-    if (reset && typeof instance.reset !== 'function') {
-        throw usage(`${Consumer.name} has no reset() method, thus rebuild() cannot reset it.`);
-    }
-
-    if (!Number.isInteger(limit) || limit < 1) {
-        throw usage(`rebuild() needs "limit" as an integer of 1 or more, not ${textOf(limit)}.`);
-    }
-
-    if (skipSequence !== undefined && (!Number.isInteger(skipSequence) || skipSequence < 1)) {
-        throw usage(`rebuild() needs "skip" as the sequence of the failed event, not ${textOf(skipSequence)}.`);
-    }
-
-    const locator = { binding, name: store };
-    const name = Consumer.name;
-
-    if (start) {
-        await callStore(locator, 'startRebuild', name, reset);
-    }
-
-    if (skipSequence !== undefined) {
-        const skipped = await callStore(locator, 'rebuildSkip', name, skipSequence);
-
-        if (!skipped.skipped) {
-            throw usage(`rebuild() can skip only the failed event of the rebuild (sequence ${skipped.failedSequence ?? 'none'}), not sequence ${skipSequence}.`);
-        }
-    }
-
-    const token = ulid();
-    let result = await callStore(locator, 'rebuildClaim', name, token, Math.min(limit, REPLAY_PAGE));
-
-    if (!result.claimed) {
-        const state = result.waiting ? { waiting: true } : result.busy ? { busy: true } : {};
-        return { done: Boolean(result.missing), events: 0, lastSequence: result.position ?? 0, ...state };
-    }
-
-    const isForgotten = (event) => forgotten.has(keyOf(locator, event.meta.aggregateUlid));
-    const pageSize = () => Math.min(limit - count, REPLAY_PAGE) || 1;
-    let position = result.position;
-    let count = 0;
-    let released = false;
-
-    // The aggregates for which this call called forget() of the consumer again. The next report names them,
-    // and the event store then removes them from its list.
-    let forgotDone = [];
-    const takeForgotDone = () => {
-        const list = forgotDone;
-        forgotDone = [];
-        return list;
-    };
-
-    // forget() in another request can erase an aggregate of a page after the consumer wrote it. The event store
-    // keeps these aggregates in pending_forget, in the same transaction as the position, until a report names them.
-    const forgetPending = async (pending) => {
-        for (const { aggregateUlid, aggregateType } of pending ?? []) {
-            if (forgotDone.includes(aggregateUlid)) {
-                continue;
-            }
-
-            try {
-                await instance.forget(aggregateUlid, aggregateType);
-            } catch (cause) {
-                throw new ConsumerError({ consumer: name, aggregateUlid, cause, failures: [{ consumer: name, cause }] });
-            }
-
-            forgotDone.push(aggregateUlid);
-        }
-    };
-
-    try {
-        if (result.phase === 'pausing') {
-            // A crash after reset() and before the next call runs reset() again. No event was given yet.
-            if (result.reset) {
-                await instance.reset({ store });
-            }
-
-            result = await callStore(locator, 'rebuildAck', name, token, { position, limit: pageSize() });
-        }
-
-        while (true) {
-            await forgetPending(result.pendingForget);
-
-            if (result.owned === false || result.finished || result.missing) {
-                break;
-            }
-
-            const rows = result.rows;
-
-            if (rows.length === 0) {
-                // Only the forget() calls were left. This report names them, and the event store ends the rebuild.
-                if (forgotDone.length === 0) {
-                    break;
-                }
-
-                result = await callStore(locator, 'rebuildAck', name, token, { position, forgotDone: takeForgotDone(), limit: pageSize() });
-                continue;
-            }
-
-            const { events, failedRow, error: loadError } = await loadRows(rows, store);
-            const ulids = [...new Set(rows.map((row) => row.aggregate_ulid))];
-            const failure = events.length > 0 ? await callConsumer(instance, events, isForgotten) : null;
-
-            // A consumer error, or an event that cannot load. The event store records the sequence of the failed
-            // event, so that rebuild({ skip }) can skip it, and the consumer stays paused.
-            if (failure || loadError) {
-                const failed = failure ? rows.find((row) => row.event_ulid === failure.event.meta.eventUlid) : failedRow;
-                const index = rows.indexOf(failed);
-                const before = index > 0 ? rows[index - 1].sequence : position;
-                const cause = failure ? failure.cause : loadError;
-
-                released = true;
-                const reported = await callStore(locator, 'rebuildAck', name, token, {
-                    position: before,
-                    ulids,
-                    forgotDone: takeForgotDone(),
-                    failure: { sequence: failed.sequence, error: errorOf(cause) },
-                }).catch(() => null);
-
-                // The event store keeps the list. This call erases the data at once, and the next call reports it.
-                await forgetPending(reported?.pendingForget).catch(() => {});
-
-                if (failure) {
-                    throw new ConsumerError({ consumer: name, ...failure, failures: [{ consumer: name, ...failure }], resumeAfter: before, sequence: failed.sequence });
-                }
-
-                throw Object.assign(loadError, { sequence: failed.sequence });
-            }
-
-            count += events.length;
-            position = rows.at(-1).sequence;
-
-            const release = count >= limit;
-            result = await callStore(locator, 'rebuildAck', name, token, { position, ulids, forgotDone: takeForgotDone(), release, limit: pageSize() });
-
-            if (release) {
-                // The forget() calls of this page run now. The next call reports them.
-                await forgetPending(result.pendingForget);
-                break;
-            }
-        }
-    } catch (error) {
-        if (!released) {
-            await callStore(locator, 'rebuildAck', name, token, { position, forgotDone: takeForgotDone(), release: true }).catch(() => {});
-        }
-
-        throw error;
-    }
-
-    return { done: Boolean(result.finished || result.missing), events: count, lastSequence: position };
-}
-
-/**
  * Returns the size of the database, the last sequence number, and the number of aggregates with a delivery
  * that is not complete, for one event store instance.
  */
@@ -652,13 +479,6 @@ export async function replay(options = {}) {
         }
 
         const page = await callStore(locator, 'readAll', sequence, Math.min(REPLAY_PAGE, limit - count), ...(filter ? [filter] : []));
-        const paused = instances.find((consumer) => page.rebuilding.includes(consumer.constructor.name));
-
-        // A rebuild gives all events to this consumer in order. A replay at the same time can break the order.
-        if (paused) {
-            throw usage(`a rebuild of ${paused.constructor.name} runs in this instance, thus replay() does not run it.`);
-        }
-
         const rows = page.rows;
 
         if (rows.length > 0) {
@@ -949,11 +769,11 @@ async function loadRows(rows, store, aggregateType = null, aggregateUlid = null,
                 throw error;
             }
 
-            return { events, failedRow: row, error };
+            return { events, error };
         }
     }
 
-    return { events, failedRow: null, error: null };
+    return { events, error: null };
 }
 
 function mismatchError(aggregateUlid, storedType, aggregateType) {

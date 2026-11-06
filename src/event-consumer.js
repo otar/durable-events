@@ -21,7 +21,4 @@ export class EventConsumer {
      * forget() of an aggregate calls this method. Erase the data of the aggregate here.
      */
     forget(aggregateUlid, aggregateType) {}
-
-    // A consumer can also have the method reset({ store }). rebuild() with reset: true calls it one time,
-    // before the first event. It must erase the data of the consumer for that event store instance.
 }

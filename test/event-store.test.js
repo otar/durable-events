@@ -302,7 +302,7 @@ describe('readAll()', () => {
 
         // A limit that equals the number of rows is complete.
         expect((await stub(name).readAll(0, 3)).complete).toBe(true);
-        expect(await stub(name).readAll(second.rows[0].sequence, 2)).toEqual({ rows: [], complete: true, scannedTo: second.rows[0].sequence, rebuilding: [] });
+        expect(await stub(name).readAll(second.rows[0].sequence, 2)).toEqual({ rows: [], complete: true, scannedTo: second.rows[0].sequence });
     });
 
     it('does not return the events of forgotten aggregates', async () => {
@@ -318,7 +318,7 @@ describe('readAll()', () => {
 
     it('rejects a limit that is not valid, and returns an empty page for an unknown instance', async () => {
         await expect(settle(() => stub(newName()).readAll(0, 0))).rejects.toThrow(TypeError);
-        expect(await stub(newName()).readAll(0, 10)).toEqual({ rows: [], complete: true, scannedTo: 0, rebuilding: [] });
+        expect(await stub(newName()).readAll(0, 10)).toEqual({ rows: [], complete: true, scannedTo: 0 });
     });
 });
 
@@ -375,5 +375,17 @@ describe('stats()', () => {
         await stub(name).forget(third);
         await expireLeases(name);
         expect(await stub(name).stats()).toMatchObject({ pendingDeliveries: 3, stoppedDeliveries: 2 });
+    });
+});
+
+describe('The tables', () => {
+    it('are made in one transaction at the first write', async () => {
+        const name = newName();
+        await seed(name, 1);
+
+        const tables = await runInDurableObject(stub(name), (instance, state) =>
+            state.storage.sql.exec("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").toArray().map((row) => row.name));
+
+        expect(tables).toEqual(['behind', 'deliveries', 'events', 'forgotten']);
     });
 });
