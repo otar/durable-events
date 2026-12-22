@@ -8,17 +8,6 @@ import { isUlid, ulid } from './ulid.js';
 // The maximum number of events in one page of replay().
 const REPLAY_PAGE = 1000;
 
-// forget() waits up to this time for a delivery in another request. A lease expires after one minute.
-const FORGET_WAIT_MS = 70_000;
-const FORGET_POLL_MS = 250;
-
-// The deliveries that run in this isolate: the key of the aggregate, and a set of lease tokens.
-const active = new Map();
-
-// The aggregates that forget() erased in this isolate. A delivery or replay() in this isolate
-// gives them no more events, also from a batch that it has in memory already.
-const forgotten = new Set();
-
 /**
  * Gives the events of one aggregate to the consumers, in version order, while the caller holds the
  * delivery lease. All consumers have the events up to version `delivered`. `events` are the events
@@ -26,9 +15,6 @@ const forgotten = new Set();
  * Returns the number of delivered events.
  */
 export async function deliver({ locator, aggregateType, aggregateTypes, aggregateUlid, token, delivered, events, loadError = null }) {
-    const key = keyOf(locator, aggregateUlid);
-    const isForgotten = () => forgotten.has(key);
-
     let count = 0;
     let batch = events.filter((event) => event.meta.version > delivered);
 
@@ -39,15 +25,13 @@ export async function deliver({ locator, aggregateType, aggregateTypes, aggregat
         loadError = null;
     }
 
-    addActive(key, token);
-
     try {
         while (true) {
             let version = delivered;
 
             if (batch.length > 0) {
                 const failed = [];
-                await runConsumers(config.consumers, batch, failed, isForgotten, true);
+                await runConsumers(config.consumers, batch, failed, true);
 
                 if (failed.length > 0) {
                     throw stopError(batch, failed);
@@ -68,11 +52,10 @@ export async function deliver({ locator, aggregateType, aggregateTypes, aggregat
                 throw loadError;
             }
 
-            // After forget(), this ack() frees the lease, and the event store gives no more events.
             const result = await callStore(locator, 'ack', aggregateUlid, token, version, false);
 
             // No rows: the delivery is complete. Not owned: another call has the lease now, and it delivers the rest.
-            if (!result.owned || result.rows.length === 0 || isForgotten()) {
+            if (!result.owned || result.rows.length === 0) {
                 break;
             }
 
@@ -87,8 +70,6 @@ export async function deliver({ locator, aggregateType, aggregateTypes, aggregat
         const report = { error: errorOf(error instanceof ConsumerError ? error.cause : error, error.consumer) };
         await callStore(locator, 'ack', aggregateUlid, token, position, true, report).catch(() => {});
         throw error;
-    } finally {
-        removeActive(key, token);
     }
 
     return count;
@@ -253,7 +234,6 @@ export async function replay(options = {}) {
 
     const instances = replayConsumers(consumers);
     const locator = { binding, name: store };
-    const isForgotten = (event) => forgotten.has(keyOf(locator, event.meta.aggregateUlid));
     let sequence = after;
     let count = 0;
     let done = false;
@@ -265,7 +245,7 @@ export async function replay(options = {}) {
         if (rows.length > 0) {
             const events = await rebuildRows(rows, locator.name);
             const failures = [];
-            const stop = await runConsumers(instances, events, failures, isForgotten);
+            const stop = await runConsumers(instances, events, failures);
 
             if (stop || failures.length > 0) {
                 const failure = stop ?? failures[0];
@@ -290,40 +270,11 @@ export async function replay(options = {}) {
     return { lastSequence: sequence, events: count, done };
 }
 
-/**
- * Stops the deliveries of a forgotten aggregate in this isolate, also of a batch in memory.
- */
-export function markForgotten(locator, aggregateUlid) {
-    forgotten.add(keyOf(locator, aggregateUlid));
-}
-
-/**
- * Waits until the delivery of the aggregate in another request ends. Thus consumer.forget() runs after
- * the last event that it gives. A delivery in this isolate stops at once, thus forget() does not wait
- * for it, also if a consumer of that delivery calls forget(). leases are the active lease tokens.
- */
-export async function waitForDelivery(locator, aggregateUlid, leases) {
-    const key = keyOf(locator, aggregateUlid);
-    const foreign = (tokens) => tokens.some((token) => !active.get(key)?.has(token));
-
-    for (let waited = 0; foreign(leases) && waited < FORGET_WAIT_MS; waited += FORGET_POLL_MS) {
-        await scheduler.wait(FORGET_POLL_MS);
-        leases = await callStore(locator, 'activeLeases', aggregateUlid);
-    }
-}
-
 // Gives a batch of events to each consumer in order. Returns the failure that stops the delivery, or null.
 // isolated: a failed consumer does not stop the others, and the result is always null.
-// The events for which isForgotten() is true do not go to the consumers.
-async function runConsumers(consumers, events, failures, isForgotten, isolated = false) {
+async function runConsumers(consumers, events, failures, isolated = false) {
     for (const consumer of consumers) {
-        const list = events.filter((event) => !isForgotten(event));
-
-        if (list.length === 0) {
-            continue;
-        }
-
-        const error = await callConsumer(consumer, list, isForgotten);
+        const error = await callConsumer(consumer, events);
 
         if (error) {
             const failure = { consumer: consumer.constructor.name, ...error };
@@ -339,14 +290,9 @@ async function runConsumers(consumers, events, failures, isForgotten, isolated =
 }
 
 // Gives the events to one consumer. Returns null, or the failed event and the cause.
-async function callConsumer(consumer, list, isForgotten) {
+async function callConsumer(consumer, list) {
     if (typeof consumer.handleAll !== 'function') {
         for (const event of list) {
-            // A consumer before this one can call forget() for this aggregate.
-            if (isForgotten(event)) {
-                continue;
-            }
-
             try {
                 await consumer.handle(event);
             } catch (cause) {
@@ -357,8 +303,6 @@ async function callConsumer(consumer, list, isForgotten) {
         return null;
     }
 
-    let batchCause;
-
     try {
         // A copy for each consumer: a consumer cannot change the list of the next consumer.
         await consumer.handleAll(Object.freeze([...list]));
@@ -367,20 +311,11 @@ async function callConsumer(consumer, list, isForgotten) {
         if (list.length === 1) {
             return { event: list[0], events: list, cause };
         }
-
-        batchCause = cause;
     }
 
     // Find the event that failed: give the same events again, one event for each call. The consumer must be
     // safe to run again for the same event. If each call succeeds, the consumer has all events.
-    let skipped = false;
-
     for (const event of list) {
-        if (isForgotten(event)) {
-            skipped = true;
-            continue;
-        }
-
         try {
             await consumer.handleAll(Object.freeze([event]));
         } catch (cause) {
@@ -388,9 +323,7 @@ async function callConsumer(consumer, list, isForgotten) {
         }
     }
 
-    // forget() erased an aggregate of the batch during the call, for example in this consumer. The error of the
-    // batch call can be the error of that forget(), thus it stays, as in version 0.3.
-    return skipped ? { event: list[0], events: list, cause: batchCause } : null;
+    return null;
 }
 
 // The rows of one aggregate: with its type and ULID. The rows of replay(): with the stored type and ULID of each row.
@@ -464,27 +397,6 @@ function errorOf(cause, consumer = undefined) {
     const message = textOf(cause instanceof Error ? cause.message : cause);
 
     return { name, message: consumer ? `${consumer}: ${message}` : message };
-}
-
-function addActive(key, token) {
-    if (!active.has(key)) {
-        active.set(key, new Set());
-    }
-
-    active.get(key).add(token);
-}
-
-function removeActive(key, token) {
-    const tokens = active.get(key);
-    tokens?.delete(token);
-
-    if (tokens?.size === 0) {
-        active.delete(key);
-    }
-}
-
-function keyOf(locator, aggregateUlid) {
-    return `${locator.binding}\u0000${locator.name}\u0000${aggregateUlid}`;
 }
 
 /**

@@ -231,17 +231,6 @@ describe('meta.custom after the save()', () => {
         ]);
     });
 
-    it('erases the metadata with the payload in forget()', async () => {
-        const name = newStore();
-        const users = UserAggregateRoot.store(name);
-        const user = users.start();
-
-        await user.withMetadata({ ip: '192.0.2.1' }).create('otar@example.com', 'hash').save();
-        expect(await users.forget(user.ulid)).toBe(1);
-
-        expect(await storedRows(name, user.ulid)).toEqual([{ version: 1, payload: '{}', metadata: null }]);
-    });
-
     it('counts the metadata in the size of a load() page', async () => {
         const notes = NoteAggregateRoot.start().withMetadata({ blob: 'm'.repeat(800_000) });
 

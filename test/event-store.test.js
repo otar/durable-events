@@ -302,17 +302,6 @@ describe('readAll()', () => {
         expect(await stub(name).readAll(second.rows[0].sequence, 2)).toEqual({ rows: [], complete: true });
     });
 
-    it('does not return the events of forgotten aggregates', async () => {
-        const name = newName();
-        const gone = await seed(name, 2);
-        const kept = await seed(name, 1);
-
-        await stub(name).forget(gone);
-
-        const result = await stub(name).readAll(0, 100);
-        expect(result.rows.map((row) => row.aggregate_ulid)).toEqual([kept]);
-    });
-
     it('rejects a limit that is not valid, and returns an empty page for an unknown instance', async () => {
         await expect(settle(() => stub(newName()).readAll(0, 0))).rejects.toThrow(TypeError);
         expect(await stub(newName()).readAll(0, 10)).toEqual({ rows: [], complete: true });
@@ -332,7 +321,6 @@ describe('stats()', () => {
 
         expect(tables).not.toContain('events');
         expect(tables).not.toContain('deliveries');
-        expect(tables).not.toContain('forgotten');
     });
 
     it('counts the last sequence and the pending deliveries', async () => {
@@ -366,12 +354,6 @@ describe('stats()', () => {
         expect((await stub(name).stats()).stoppedDeliveries).toBe(1);
         await expireLeases(name);
         expect((await stub(name).stats()).stoppedDeliveries).toBe(2);
-
-        // forget() during an active delivery keeps the row. After the lease expires, the row is still not a stopped delivery.
-        const third = await seed(name, 1, ulid());
-        await stub(name).forget(third);
-        await expireLeases(name);
-        expect(await stub(name).stats()).toMatchObject({ pendingDeliveries: 3, stoppedDeliveries: 2 });
     });
 });
 
@@ -383,6 +365,6 @@ describe('The tables', () => {
         const tables = await runInDurableObject(stub(name), (instance, state) =>
             state.storage.sql.exec("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").toArray().map((row) => row.name));
 
-        expect(tables).toEqual(['deliveries', 'events', 'forgotten']);
+        expect(tables).toEqual(['deliveries', 'events']);
     });
 });

@@ -430,7 +430,6 @@ describe('EventStore', () => {
         const chatUlid = ulid();
         await expect(ChatAggregateRoot.load(chatUlid)).rejects.toMatchObject({ code: 'USAGE' });
         expect(() => ChatAggregateRoot.start(chatUlid)).toThrow('storeName = null');
-        await expect(ChatAggregateRoot.forget(chatUlid)).rejects.toMatchObject({ code: 'USAGE' });
         await expect(ChatAggregateRoot.redeliver(chatUlid)).rejects.toMatchObject({ code: 'USAGE' });
 
         // fromHistory() needs no instance.

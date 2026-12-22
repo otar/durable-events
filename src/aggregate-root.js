@@ -1,7 +1,7 @@
 import { waitUntil } from 'cloudflare:workers';
 import { checkFormerNames, config, defaultStoreName, eventClass, eventName } from './config.js';
-import { checkOptions, deliver, markForgotten, redeliverAggregate, waitForDelivery } from './delivery.js';
-import { ConcurrencyError, ConsumerError, DurableEventsError, mismatchError, textOf, usage } from './errors.js';
+import { checkOptions, deliver, redeliverAggregate } from './delivery.js';
+import { ConcurrencyError, DurableEventsError, mismatchError, textOf, usage } from './errors.js';
 import { NO_METADATA, addMetadata, checkPayloadSize, isMadeEvent, makeEvent, payloadOf, rebuild, schemaVersion } from './events.js';
 import { callStore } from './store.js';
 import { isUlid, ulid } from './ulid.js';
@@ -91,14 +91,6 @@ export class AggregateRoot {
     }
 
     /**
-     * Erases the payloads of all events of an aggregate, and calls forget() of each consumer.
-     * After this, load() and save() of the aggregate throw an error. Returns the number of erased events.
-     */
-    static forget(aggregateUlid) {
-        return AggregateRoot.#forget(this, aggregateUlid, null);
-    }
-
-    /**
      * Delivers the stopped delivery of an aggregate, for example after a consumer error.
      * Returns the number of delivered events.
      */
@@ -121,7 +113,6 @@ export class AggregateRoot {
             load: (aggregateUlid) => AggregateRoot.#load(this, aggregateUlid, name),
             history: (aggregateUlid, options) => AggregateRoot.#history(this, aggregateUlid, name, options),
             start: (aggregateUlid = ulid()) => AggregateRoot.#make(this, aggregateUlid, name),
-            forget: (aggregateUlid) => AggregateRoot.#forget(this, aggregateUlid, name),
             redeliver: (aggregateUlid) => AggregateRoot.#redeliver(this, aggregateUlid, name),
         });
     }
@@ -192,10 +183,6 @@ export class AggregateRoot {
         do {
             page = await callStore(locator, 'load', aggregateUlid, version, until);
 
-            if (page.forgotten) {
-                throw forgotten(AggregateClass.name, aggregateUlid);
-            }
-
             for (const row of page.rows) {
                 if (row.aggregate_type !== AggregateClass.name && !formerNames.includes(row.aggregate_type)) {
                     throw mismatchError(aggregateUlid, row.aggregate_type, AggregateClass.name);
@@ -210,36 +197,6 @@ export class AggregateRoot {
                 version = row.version;
             }
         } while (!page.complete);
-    }
-
-    static async #forget(AggregateClass, aggregateUlid, name) {
-        const aggregate = AggregateRoot.#make(AggregateClass, aggregateUlid, name);
-        const locator = aggregate.#locator();
-        const result = await callStore(locator, 'forget', aggregateUlid, aggregateTypes(AggregateClass));
-
-        if (!result.forgotten) {
-            throw mismatchError(aggregateUlid, result.aggregateType, AggregateClass.name);
-        }
-
-        // A delivery that runs now must not give an event to a consumer after its forget().
-        markForgotten(locator, aggregateUlid);
-        await waitForDelivery(locator, aggregateUlid, result.activeLeases);
-
-        const failures = [];
-
-        for (const consumer of config.consumers) {
-            try {
-                await consumer.forget(aggregateUlid, AggregateClass.name);
-            } catch (cause) {
-                failures.push({ consumer: consumer.constructor.name, cause });
-            }
-        }
-
-        if (failures.length > 0) {
-            throw new ConsumerError({ ...failures[0], aggregateUlid, failures });
-        }
-
-        return result.events;
     }
 
     static async #redeliver(AggregateClass, aggregateUlid, name) {
@@ -378,10 +335,6 @@ export class AggregateRoot {
             })),
             leased ? { token: this.#token } : undefined,
         );
-
-        if (result.forgotten) {
-            throw forgotten(this.constructor.name, this.#ulid);
-        }
 
         if (!result.stored) {
             // A retry after a lost response can find the first events of the batch stored already.
@@ -540,8 +493,4 @@ function checkClass(AggregateClass) {
 // The stored aggregate types that belong to a class: its name and its former names.
 function aggregateTypes(AggregateClass) {
     return [AggregateClass.name, ...checkFormerNames(AggregateClass)];
-}
-
-function forgotten(aggregateType, aggregateUlid) {
-    return new DurableEventsError('AGGREGATE_FORGOTTEN', `durable-events: ${aggregateType} ${aggregateUlid} is forgotten.`);
 }

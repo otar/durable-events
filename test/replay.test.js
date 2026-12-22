@@ -1,12 +1,9 @@
-import { runInDurableObject } from 'cloudflare:test';
 import { env } from 'cloudflare:workers';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { ConsumerError, EventConsumer, replay, setupDurableEvents, ulid } from '../src/index.js';
-import NoteAggregateRoot from './fixtures/aggregates/NoteAggregateRoot.js';
 import TaskListAggregateRoot from './fixtures/aggregates/TaskListAggregateRoot.js';
 import UserAggregateRoot from './fixtures/aggregates/UserAggregateRoot.js';
-import UserMarkedActive from './fixtures/events/UserMarkedActive.js';
-import { deliveryRows, entry, storedEvent } from './helpers.js';
+import { entry, storedEvent } from './helpers.js';
 
 const events = import.meta.glob('./fixtures/events/*.js', { eager: true, import: 'default' });
 
@@ -81,11 +78,6 @@ async function sequences(name) {
 async function seedLarge(name) {
     const batch = Array.from({ length: 1001 }, (_, index) => storedEvent(index + 1, 'TaskAdded', { name: `task ${index + 1}`, priority: 'low' }, 3));
     await storeStub(name).append('TaskListAggregateRoot', ulid(), 0, batch);
-}
-
-async function payloads(name, aggregateUlid) {
-    return runInDurableObject(storeStub(name), (instance, state) =>
-        state.storage.sql.exec('SELECT payload FROM events WHERE aggregate_ulid = ? ORDER BY version', aggregateUlid).toArray().map((row) => row.payload));
 }
 
 beforeEach(() => {
@@ -263,24 +255,6 @@ describe('replay()', () => {
         expect(seen).toEqual(['Batcher 10']);
     });
 
-    it('does not replay the events of a forgotten aggregate', async () => {
-        const name = newStore();
-        const users = UserAggregateRoot.store(name);
-        const gone = users.start();
-        const kept = users.start();
-
-        await gone.create('gone@example.com', 'hash').save();
-        await kept.create('kept@example.com', 'hash').save();
-        await gone.markActive().save();
-        await users.forget(gone.ulid);
-
-        setupDurableEvents({ events, consumers: [Recorder] });
-        const result = await replay({ store: name });
-
-        expect(result.events).toBe(1);
-        expect(metas.map((meta) => meta.aggregateUlid)).toEqual([kept.ulid]);
-    });
-
     it('runs the upcasters for stored events with an older schema version', async () => {
         const name = newStore();
         const listUlid = ulid();
@@ -322,135 +296,6 @@ describe('replay()', () => {
         for (const store of [null, '', 123]) {
             await expect(replay({ store })).rejects.toThrow('replay() needs "store" as a string that is not empty');
         }
-    });
-});
-
-describe('forget()', () => {
-    it('erases the events of an aggregate, so that load() and save() fail', async () => {
-        const name = newStore();
-
-        class ForgetUserAggregateRoot extends UserAggregateRoot {
-            static storeName = name;
-        }
-
-        const user = ForgetUserAggregateRoot.start();
-        await user.create('otar@example.com', 'hash').save();
-        await user.markActive().save();
-
-        // An object that load() gave before forget().
-        const loaded = await ForgetUserAggregateRoot.load(user.ulid);
-
-        expect(await ForgetUserAggregateRoot.forget(user.ulid)).toBe(2);
-
-        await expect(ForgetUserAggregateRoot.load(user.ulid)).rejects.toMatchObject({ code: 'AGGREGATE_FORGOTTEN' });
-
-        const sequenceBefore = (await storeStub(name).stats()).lastSequence;
-        await expect(loaded.recordThat(new UserMarkedActive()).save())
-            .rejects.toMatchObject({ code: 'AGGREGATE_FORGOTTEN' });
-        expect((await storeStub(name).stats()).lastSequence).toBe(sequenceBefore);
-        expect(await payloads(name, user.ulid)).toEqual(['{}', '{}']);
-
-        expect(await storeStub(name).load(user.ulid)).toMatchObject({ forgotten: true });
-    });
-
-    it('calls forget() of each configured consumer with the ULID and the aggregate type', async () => {
-        const name = newStore();
-        const users = UserAggregateRoot.store(name);
-        const user = users.start();
-        await user.create('otar@example.com', 'hash').save();
-
-        class ForgetA extends EventConsumer {
-            forget(aggregateUlid, aggregateType) {
-                seen.push(`ForgetA ${aggregateType} ${aggregateUlid}`);
-            }
-        }
-
-        class ForgetB extends EventConsumer {
-            async forget(aggregateUlid, aggregateType) {
-                seen.push(`ForgetB ${aggregateType} ${aggregateUlid}`);
-            }
-        }
-
-        setupDurableEvents({ events, consumers: [ForgetA, ForgetB] });
-        await users.forget(user.ulid);
-
-        expect(seen).toEqual([`ForgetA UserAggregateRoot ${user.ulid}`, `ForgetB UserAggregateRoot ${user.ulid}`]);
-    });
-
-    it('gives a ConsumerError with the failures, after all consumers ran', async () => {
-        const name = newStore();
-        const users = UserAggregateRoot.store(name);
-        const user = users.start();
-        await user.create('otar@example.com', 'hash').save();
-
-        class BrokenForget extends EventConsumer {
-            forget() {
-                throw new Error('Cannot erase the data.');
-            }
-        }
-
-        class LaterForget extends EventConsumer {
-            forget(aggregateUlid) {
-                seen.push(`LaterForget ${aggregateUlid}`);
-            }
-        }
-
-        setupDurableEvents({ events, consumers: [BrokenForget, LaterForget] });
-        const error = await users.forget(user.ulid).catch((caught) => caught);
-
-        expect(error).toBeInstanceOf(ConsumerError);
-        expect(error).toMatchObject({ code: 'CONSUMER_FAILED', consumer: 'BrokenForget', aggregateUlid: user.ulid });
-        expect(error.failures.map((failure) => failure.consumer)).toEqual(['BrokenForget']);
-        expect(error.failures[0].cause.message).toBe('Cannot erase the data.');
-        expect(seen).toEqual([`LaterForget ${user.ulid}`]);
-
-        // The event store erased the aggregate before the consumers ran.
-        await expect(users.load(user.ulid)).rejects.toMatchObject({ code: 'AGGREGATE_FORGOTTEN' });
-        expect(await payloads(name, user.ulid)).toEqual(['{}']);
-    });
-
-    it('rejects the wrong class and erases nothing', async () => {
-        const name = newStore();
-        const user = UserAggregateRoot.store(name).start();
-        await user.create('otar@example.com', 'hash').save();
-
-        await expect(TaskListAggregateRoot.store(name).forget(user.ulid)).rejects.toMatchObject({ code: 'AGGREGATE_TYPE_MISMATCH' });
-
-        expect(await payloads(name, user.ulid)).toEqual([JSON.stringify({ email: 'otar@example.com', passwordHash: 'hash' })]);
-        expect((await UserAggregateRoot.store(name).load(user.ulid)).email).toBe('otar@example.com');
-    });
-
-    it('erases the events in the instance that store() names', async () => {
-        const note = NoteAggregateRoot.store(`note-${ulid()}`);
-        const noteUlid = ulid();
-        await note.start(noteUlid).add('Secret', ['private']).save();
-
-        expect(await note.forget(noteUlid)).toBe(1);
-
-        await expect(note.load(noteUlid)).rejects.toMatchObject({ code: 'AGGREGATE_FORGOTTEN' });
-        expect(await NoteAggregateRoot.load(noteUlid)).toMatchObject({ version: 0 });
-    });
-
-    it('stops the redelivery of the events of the aggregate', async () => {
-        const name = newStore();
-        const users = UserAggregateRoot.store(name);
-        const user = users.start();
-
-        class AlwaysFails extends EventConsumer {
-            handle() {
-                throw new Error('Consumer failure for the test.');
-            }
-        }
-
-        setupDurableEvents({ events, consumers: [AlwaysFails] });
-        await expect(user.create('otar@example.com', 'hash').save()).rejects.toBeInstanceOf(ConsumerError);
-        expect(await users.redeliver(user.ulid).catch(() => -1)).toBe(-1);
-        expect((await deliveryRows(name)).length).toBe(1);
-
-        await users.forget(user.ulid);
-
-        expect(await deliveryRows(name)).toEqual([]);
-        expect(await users.redeliver(user.ulid)).toBe(0);
     });
 });
 

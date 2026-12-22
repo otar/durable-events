@@ -16,9 +16,4 @@ export class EventConsumer {
     static replay = true;
 
     handle(event) {}
-
-    /**
-     * forget() of an aggregate calls this method. Erase the data of the aggregate here.
-     */
-    forget(aggregateUlid, aggregateType) {}
 }

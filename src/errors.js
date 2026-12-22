@@ -3,7 +3,6 @@
  *
  * - INVALID_ULID: the ULID is not valid.
  * - AGGREGATE_TYPE_MISMATCH: the ULID belongs to an aggregate of another class.
- * - AGGREGATE_FORGOTTEN: forget() erased the aggregate.
  * - PAYLOAD_TOO_LARGE: the payload of an event is too large for the event store.
  * - UNKNOWN_EVENT: this code cannot load a stored event, for example an event from newer code.
  * - CONCURRENCY: a ConcurrencyError.
@@ -47,19 +46,17 @@ export class ConcurrencyError extends DurableEventsError {
  * A consumer threw an error. The events are stored.
  */
 export class ConsumerError extends DurableEventsError {
-    constructor({ consumer, event = null, events = event ? [event] : [], cause, failures = [], undelivered = [], aggregateUlid, resumeAfter, sequence }) {
+    constructor({ consumer, event, events = [event], cause, failures = [], undelivered = [], resumeAfter, sequence }) {
         super(
             'CONSUMER_FAILED',
-            (event
-                ? `durable-events: consumer ${consumer} failed for event ${event.meta.eventUlid} (${event.meta.type}). The events are stored.`
-                : `durable-events: consumer ${consumer} failed to forget ${aggregateUlid}.`)
-                + ` Cause: ${causeText(cause)}`,
+            `durable-events: consumer ${consumer} failed for event ${event.meta.eventUlid} (${event.meta.type}). The events are stored. `
+                + `Cause: ${causeText(cause)}`,
             { cause },
         );
 
         this.name = 'ConsumerError';
         this.consumer = consumer;
-        this.aggregateUlid = event?.meta.aggregateUlid ?? aggregateUlid;
+        this.aggregateUlid = event.meta.aggregateUlid;
         this.undelivered = undelivered;
 
         if (resumeAfter !== undefined) {
@@ -74,7 +71,7 @@ export class ConsumerError extends DurableEventsError {
         // properties of an error, thus these properties are not enumerable.
         hide(this, 'event', event);
         hide(this, 'events', events);
-        hide(this, 'failures', failures.map((failure) => hide({ consumer: failure.consumer, cause: failure.cause }, 'event', failure.event ?? null)));
+        hide(this, 'failures', failures.map((failure) => hide({ consumer: failure.consumer, cause: failure.cause }, 'event', failure.event)));
     }
 
     /**
@@ -87,11 +84,11 @@ export class ConsumerError extends DurableEventsError {
             message: this.message,
             consumer: this.consumer,
             aggregateUlid: this.aggregateUlid,
-            event: this.event ? metaOf(this.event) : null,
+            event: metaOf(this.event),
             cause: describe(this.cause),
             failures: this.failures.map((failure) => ({
                 consumer: failure.consumer,
-                event: failure.event ? metaOf(failure.event) : null,
+                event: metaOf(failure.event),
                 cause: describe(failure.cause),
             })),
             undelivered: this.undelivered,
