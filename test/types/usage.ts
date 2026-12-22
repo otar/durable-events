@@ -64,10 +64,6 @@ class ProfileProjection extends EventConsumer {
     handle(event: Recorded): void {
         console.log(event.meta.type, event.meta.version);
     }
-
-    async forget(aggregateUlid: string, aggregateType: string): Promise<void> {
-        console.log(aggregateUlid, aggregateType);
-    }
 }
 
 class BatchProjection extends EventConsumer {
@@ -97,7 +93,6 @@ export async function run(id: string): Promise<void> {
 
     const version: number = saved.version + started.version + loaded.version + fresh.version + shared.version;
     const unsaved: readonly Recorded[] = history.unsavedEvents;
-    const erased: number = await UserAggregateRoot.forget(id);
     const delivered: number = await UserAggregateRoot.redeliver(id);
     const replayed = await replay({ consumers: [BatchProjection], after: 0, limit: 10 });
     const redelivered = await redeliver({ store: 'global', limit: 5 });
@@ -106,7 +101,7 @@ export async function run(id: string): Promise<void> {
     const skipped: boolean = (await skip({ aggregateUlid: id, version: rows[0]?.failedVersion ?? 1 })).skipped;
     const done: boolean = replayed.done;
 
-    console.log(version, unsaved, erased, delivered, replayed.lastSequence, replayed.events, done, redelivered.errors, isUlid(id), databaseSize, pendingDeliveries, next, skipped);
+    console.log(version, unsaved, delivered, replayed.lastSequence, replayed.events, done, redelivered.errors, isUlid(id), databaseSize, pendingDeliveries, next, skipped);
 
     // @ts-expect-error a ULID is a string
     await UserAggregateRoot.load(42);
@@ -173,7 +168,7 @@ export function checkTypes(value: string): void {
         console.log(length);
     }
 
-    const error = new ConsumerError({ consumer: 'UserProjection', cause: new Error('down') });
+    const error = new ConsumerError({ consumer: 'UserProjection', event: testEvent(new UserRegistered('Ada')), cause: new Error('down') });
     const versions: number[] = error.undelivered.map((meta) => meta.version);
     const logged: string[] = error.toJSON().undelivered.map((meta) => meta.eventUlid);
     const conflict = new ConcurrencyError({ aggregateType: 'UserAggregateRoot', aggregateUlid: value, expectedVersion: 1, actualVersion: 2 });

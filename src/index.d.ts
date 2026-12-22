@@ -65,12 +65,6 @@ export class AggregateRoot {
     static fromHistory<T extends AggregateRoot>(this: new () => T, aggregateUlid: string, events: readonly object[]): T;
 
     /**
-     * Erases the payloads of all events of an aggregate, and calls forget() of each consumer.
-     * Returns the number of erased events.
-     */
-    static forget(aggregateUlid: string): Promise<number>;
-
-    /**
      * Delivers the stopped delivery of an aggregate, for example after a consumer error.
      * Returns the number of delivered events.
      */
@@ -112,7 +106,6 @@ export interface AggregateStore<T extends AggregateRoot> {
     load(aggregateUlid: string): Promise<T>;
     history(aggregateUlid: string, options?: HistoryOptions): Promise<readonly Recorded[]>;
     start(aggregateUlid?: string): T;
-    forget(aggregateUlid: string): Promise<number>;
     redeliver(aggregateUlid: string): Promise<number>;
 }
 
@@ -141,11 +134,6 @@ export class EventConsumer {
      * one event for each call, to find the failed event.
      */
     handleAll?(events: readonly Recorded[]): void | Promise<void>;
-
-    /**
-     * forget() of an aggregate calls this method. Erase the data of the aggregate here. aggregateType is the class name.
-     */
-    forget(aggregateUlid: string, aggregateType: string): void | Promise<void>;
 }
 
 export interface SetupDurableEventsOptions {
@@ -271,7 +259,6 @@ export function stats(options?: StatsOptions): Promise<Stats>;
 export type DurableEventsErrorCode =
     | 'INVALID_ULID'
     | 'AGGREGATE_TYPE_MISMATCH'
-    | 'AGGREGATE_FORGOTTEN'
     | 'PAYLOAD_TOO_LARGE'
     | 'UNKNOWN_EVENT'
     | 'CONCURRENCY'
@@ -308,12 +295,12 @@ export interface ConsumerErrorLog {
     code: 'CONSUMER_FAILED';
     message: string;
     consumer: string;
-    aggregateUlid: string | undefined;
-    event: EventSummary | null;
+    aggregateUlid: string;
+    event: EventSummary;
     cause: { name: string; message: string; stack?: string } | string;
     failures: Array<{
         consumer: string;
-        event: EventSummary | null;
+        event: EventSummary;
         cause: { name: string; message: string; stack?: string } | string;
     }>;
     undelivered: EventSummary[];
@@ -325,19 +312,18 @@ export interface ConsumerErrorLog {
 export class ConsumerError extends DurableEventsError {
     constructor(details: {
         consumer: string;
-        event?: Recorded | null;
+        event: Recorded;
         events?: Recorded[];
         cause?: unknown;
-        failures?: Array<{ consumer: string; event?: Recorded | null; cause: unknown }>;
+        failures?: Array<{ consumer: string; event: Recorded; cause: unknown }>;
         undelivered?: EventSummary[];
-        aggregateUlid?: string;
         resumeAfter?: number;
         sequence?: number;
     });
     readonly code: 'CONSUMER_FAILED';
-    /** The class name of the consumer that stopped the delivery or replay(), or of the first consumer that failed in forget(). */
+    /** The class name of the consumer that stopped the delivery or replay(). */
     readonly consumer: string;
-    readonly aggregateUlid: string | undefined;
+    readonly aggregateUlid: string;
     /** The events whose delivery is not complete, without payloads. The next save() or redeliver() delivers them. */
     undelivered: EventSummary[];
     /** For replay(): all consumers have the events up to this sequence number. */
@@ -345,11 +331,11 @@ export class ConsumerError extends DurableEventsError {
     /** For replay(): the sequence number of the failed event. */
     sequence?: number;
     /** The event that failed. Not enumerable, because it has the payload. */
-    event: Recorded | null;
+    event: Recorded;
     /** The events of the failed call. Not enumerable. */
     events: Recorded[];
     /** All consumers that failed. Not enumerable. */
-    failures: Array<{ consumer: string; event: Recorded | null; cause: unknown }>;
+    failures: Array<{ consumer: string; event: Recorded; cause: unknown }>;
     /** The data for a log, without payloads. */
     toJSON(): ConsumerErrorLog;
 }
@@ -393,7 +379,7 @@ export interface AckReport {
 
 export type AppendResult =
     | { stored: true; lastVersion: number; delivery?: { delivered: number } | null }
-    | { stored: false; forgotten?: true; lastVersion: number; storedCount: number };
+    | { stored: false; lastVersion: number; storedCount: number };
 
 /**
  * The Durable Object that keeps the events. Export it from your Worker entry.
@@ -403,7 +389,6 @@ export class EventStore<Env = unknown> extends DurableObject<Env> {
     load(aggregateUlid: string, afterVersion?: number, untilVersion?: number): {
         rows: StoredEvent[];
         complete: boolean;
-        forgotten?: true;
     };
 
     /**
@@ -453,17 +438,6 @@ export class EventStore<Env = unknown> extends DurableObject<Env> {
         rows: StoredEventWithSequence[];
         complete: boolean;
     };
-
-    /**
-     * Erases the payloads and the metadata of all events of an aggregate. The versions stay.
-     * activeLeases has the token of the delivery that runs now. The delivery stops at its next report.
-     */
-    forget(aggregateUlid: string, aggregateTypes?: string[]):
-        | { forgotten: true; events: number; activeLeases: string[] }
-        | { forgotten: false; aggregateType: string };
-
-    /** Returns the token of the delivery that runs now for a forgotten aggregate. */
-    activeLeases(aggregateUlid: string): string[];
 
     /** Returns the size of the database in bytes, the last sequence number, and the aggregates with events to deliver. */
     stats(): Stats;

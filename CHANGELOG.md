@@ -4,6 +4,22 @@ This file lists the changes of each version. The format follows [Keep a Changelo
 
 ## [Unreleased]
 
+### Removed
+
+- **Breaking**: `AggregateRoot.forget(ulid)`, and `forget()` of the object that `store(name)` returns. The library cannot change or erase a stored event. Your project decides how it handles personal data (see "Secrets and personal data" in the README).
+- **Breaking**: The consumer method `forget(aggregateUlid, aggregateType)`. The library never calls it.
+- **Breaking**: The error code `AGGREGATE_FORGOTTEN`.
+- **Breaking**: The RPC methods `forget()` and `activeLeases()` of the event store, and the property `forgotten` in the results of its RPC methods `load()` and `append()`.
+- **Breaking**: The table `forgotten` of the event store. New instances have only the tables `events` and `deliveries`. Old databases keep the table `forgotten`, and nothing reads it. The first `save()` in a new event store instance writes 5 rows for the tables. Version 0.5.0 wrote 7 rows.
+- **Breaking**: The form of `ConsumerError` without an event, and the field `aggregateUlid` of its constructor. The constructor needs `event`. In the types, `aggregateUlid`, `event`, and the `event` of each item of `failures` are never `null` or `undefined`. The property `aggregateUlid` stays, and it comes from the event.
+
+### Upgrade from 0.5 to 0.6
+
+1. Do not upgrade an event store instance that has rows in the table `forgotten`. The new version does not read this table. Then `load()` and `replay()` give the erased events again, with the payload `{}`.
+2. Remove each call of `AggregateRoot.forget(ulid)` and `store(name).forget(ulid)`.
+3. Remove the method `forget()` from your consumers. The library does not call it.
+4. Remove the code for the error code `AGGREGATE_FORGOTTEN`.
+
 ## [0.5.0] - 2026-11-06
 
 ### Changed

@@ -6,7 +6,7 @@ import UserAggregateRoot from './fixtures/aggregates/UserAggregateRoot.js';
 import { received } from './fixtures/consumers/RecordingConsumer.js';
 import UserCreated from './fixtures/events/UserCreated.js';
 import UserMarkedActive from './fixtures/events/UserMarkedActive.js';
-import { caught, storedEvent } from './helpers.js';
+import { caught, settle, storedEvent } from './helpers.js';
 
 const eventGlob = () => import.meta.glob('./fixtures/events/*.js', { eager: true, import: 'default' });
 
@@ -404,10 +404,6 @@ describe('error codes', () => {
         await env.EVENT_STORE.getByName('global').append('UserAggregateRoot', unknownUlid, 0, [storedEvent(1, 'NoSuchEvent', {})]);
         await caught(() => UserAggregateRoot.load(unknownUlid), 'UNKNOWN_EVENT');
 
-        // AGGREGATE_FORGOTTEN
-        await UserAggregateRoot.forget(userUlid);
-        await caught(() => UserAggregateRoot.load(userUlid), 'AGGREGATE_FORGOTTEN');
-
         // CONCURRENCY
         const concurrentUlid = ulid();
         await UserAggregateRoot.start(concurrentUlid).create('a@example.com', 'hash').save();
@@ -415,6 +411,19 @@ describe('error codes', () => {
 
         // USAGE
         await caught(() => UserAggregateRoot.fromHistory(ulid(), null), 'USAGE');
+    });
+});
+
+describe('Stored events', () => {
+    it('are permanent: the event store and the classes have no method forget()', async () => {
+        const name = `permanent-${ulid()}`;
+
+        // The stub of a Durable Object accepts each method name. Only a call shows that the method does not exist.
+        await expect(settle(() => env.EVENT_STORE.getByName(name).forget(ulid()))).rejects.toThrow('The RPC receiver does not implement');
+
+        expect(AggregateRoot.forget).toBeUndefined();
+        expect(UserAggregateRoot.store(name).forget).toBeUndefined();
+        expect(EventConsumer.prototype.forget).toBeUndefined();
     });
 });
 

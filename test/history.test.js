@@ -117,18 +117,13 @@ describe('AggregateRoot.history()', () => {
         expect(part.map((event) => event.meta.version)).toEqual([3, 4, 5, 6, 7, 8]);
     }, 30_000);
 
-    it('throws for a forgotten aggregate, and for an aggregate of another class', async () => {
+    it('throws for an aggregate of another class', async () => {
         const name = newStore();
-        const users = UserAggregateRoot.store(name);
-        const user = users.start();
-        const other = users.start();
+        const user = UserAggregateRoot.store(name).start();
 
         await user.create('otar@example.com', 'hash').save();
-        await other.create('other@example.com', 'hash').save();
-        await users.forget(user.ulid);
 
-        await caught(() => users.history(user.ulid), 'AGGREGATE_FORGOTTEN');
-        await caught(() => TaskListAggregateRoot.store(name).history(other.ulid), 'AGGREGATE_TYPE_MISMATCH');
+        await caught(() => TaskListAggregateRoot.store(name).history(user.ulid), 'AGGREGATE_TYPE_MISMATCH');
     });
 
     it('checks its arguments', async () => {

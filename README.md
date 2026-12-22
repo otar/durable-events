@@ -202,37 +202,20 @@ The library adds a read-only `event.meta` to the copy:
 
 ## Secrets and personal data
 
-Events are permanent. The event store keeps each event, and only `forget()` can erase a payload and its metadata.
+Events are permanent. The library cannot change or erase a stored event. This includes its payload and its metadata.
 
-- Never put secrets in an event, for example passwords, password hashes, or tokens. Keep them in a table that you can change, for example in D1.
-- Put as little personal data in events as possible.
+Never put secrets in an event, for example passwords, password hashes, or tokens. Keep them in a table that you can change, for example in D1.
 
-`forget(ulid)` erases the payloads and the metadata of all events of an aggregate. Then it calls `forget()` of each consumer, so that each consumer can erase its own data:
+Your project decides how it handles personal data. It must select its method before it stores the first event with personal data. These are two possible methods:
 
-```js
-const erased = await UserAggregateRoot.forget(userUlid);
-```
+- Method 1: a table outside the events. Keep the personal data in this table, and put only an ID in the event. To erase the data, delete its row. The cost: the events are not the only source of truth, and `replay()` alone cannot make this data again.
+- Method 2: one key for each person (crypto-shredding). Encrypt the personal data in the event with the key of the person. Keep the keys in a table outside the events. To erase the data, delete the key. Then nobody can read the data in the events. The cost: your project must manage the keys. The legal status of this method as erasure is disputed.
 
-`forget()` returns the number of erased events. After `forget()`:
-
-- `load()` and `save()` of this ULID throw an error with the code `AGGREGATE_FORGOTTEN`.
-- `replay()` does not give the events of the aggregate. The delivery of its events stops, and the aggregate has no stopped delivery.
-- The event store keeps the other values of `event.meta`: the ULIDs, the types, the version, and the time.
-
-If `forget()` of a consumer throws an error, the other consumers still run. Then `forget()` throws a `ConsumerError`, and the payloads are erased already. Repair the consumer. Then call `forget()` again.
-
-A delivery of the aggregate can run at the same time as `forget()`. Then `forget()` stops it, so that no consumer gets an event of the aggregate after its own `forget()`:
-
-- A delivery in the same isolate stops at once, also in a batch that it has in memory. This includes a consumer that calls `forget()` for the aggregate of its event.
-- For a delivery in another request, `forget()` waits until it reports its batch. Then it stops. `forget()` waits for approximately 70 seconds at most, because a lease expires after 60 seconds.
-
-For personal data that must be in events, encrypt the data with a key for each person. Keep the keys in a table where you can delete a key, for example in D1. If you delete the key of a person, nobody can read the data of that person in the events (crypto-shredding).
-
-Durable Objects can restore their storage to a time in the last 30 days (point-in-time recovery). Thus an erased payload stays in this history for 30 days.
+The library does not recommend one method. Your project must examine its legal requirements.
 
 ## Change an event
 
-The stored events do not change, except when `forget()` erases a payload. If the payload of an event class changes, add an upcaster to the class. The library runs the upcasters each time it reads a stored event: in `load()`, in a delivery, and in `replay()`. Thus `applyEvents()` and the consumers always get the current shape.
+The stored events do not change. If the payload of an event class changes, add an upcaster to the class. The library runs the upcasters each time it reads a stored event: in `load()`, in a delivery, and in `replay()`. Thus `applyEvents()` and the consumers always get the current shape.
 
 ```js
 // src/events/AddressChanged.js
@@ -350,9 +333,8 @@ Members of an aggregate:
 | `static history(ulid, options?)` | Async. Returns the stored events of the aggregate as a frozen array (see [History](#history)). |
 | `static start(ulid?)` | Returns a new, empty aggregate, without a call to the event store. Without a ULID, it makes a new ULID. If the ULID has events already, `save()` throws a `ConcurrencyError`. Use it for a new aggregate: it saves one call to the event store. |
 | `static fromHistory(ulid, events)` | Returns an aggregate with the given events applied, without the event store: in a test, or for the state at an earlier version. The aggregate cannot save (see [Testing your aggregates](#testing-your-aggregates) and [History](#history)). |
-| `static forget(ulid)` | Async. Erases the payloads of the aggregate, and calls `forget()` of each consumer (see [Secrets and personal data](#secrets-and-personal-data)). Returns the number of erased events. |
 | `static redeliver(ulid)` | Async. Delivers the stopped delivery of the aggregate, for example after a consumer error. It gives the events from the failed event to all consumers again (see [Delivery](#delivery)). Returns the number of delivered events. |
-| `static store(name)` | Returns an object with `load(ulid)`, `history(ulid, options?)`, `start(ulid?)`, `forget(ulid)`, and `redeliver(ulid)` for the event store instance with this name (see [Event store instances](#event-store-instances)). |
+| `static store(name)` | Returns an object with `load(ulid)`, `history(ulid, options?)`, `start(ulid?)`, and `redeliver(ulid)` for the event store instance with this name (see [Event store instances](#event-store-instances)). |
 | `recordThat(event)` | Applies a frozen copy of the event, and adds the copy to the new events. Returns the aggregate. Call it in a command, not in `applyEvents()`. |
 | `withMetadata(metadata)` | Adds metadata to each later event of this object (see [Metadata](#metadata)). Returns the aggregate. |
 | `save()` | Async. Stores the new events, then delivers them to the consumers. Returns the aggregate. |
@@ -404,7 +386,7 @@ Rules for metadata:
 - Call `withMetadata()` before a command or in a command. In `applyEvents()`, it throws an error, the same as `recordThat()`.
 - Put domain data in the payload, for example the user that approves an order. Use metadata for audits and for tracing.
 - The payload and the metadata of one event must be 1,900,000 bytes or less together.
-- `forget()` erases the metadata with the payload (see [Secrets and personal data](#secrets-and-personal-data)).
+- The metadata is permanent, the same as the payload. Do not put secrets in it (see [Secrets and personal data](#secrets-and-personal-data)).
 - `ConsumerError.toJSON()` does not include the metadata. The upcasters do not change it.
 - An event without metadata has an empty object in `event.meta.custom`.
 
@@ -457,7 +439,7 @@ The options of `history()`:
 
 - The result is a frozen array, in version order. The events are the same as the events that `load()` gives to `applyEvents()`: frozen, with `meta`, and after the upcasters.
 - For an unknown ULID, `history()` returns an empty array.
-- For a forgotten aggregate, `history()` throws an error with the code `AGGREGATE_FORGOTTEN`. For the ULID of an aggregate of another class, it throws an error with the code `AGGREGATE_TYPE_MISMATCH`.
+- For the ULID of an aggregate of another class, `history()` throws an error with the code `AGGREGATE_TYPE_MISMATCH`.
 - `history()` keeps all the events in memory, the same as `load()`. For a large aggregate, give `after` and `until`.
 
 For the state at an earlier version, give the events to `fromHistory()`:
@@ -504,16 +486,6 @@ export default class UserProjection extends EventConsumer {
                 break;
         }
     }
-
-    // forget() of an aggregate calls this method, for each aggregate type.
-    async forget(aggregateUlid, aggregateType) {
-        // Two aggregates of different classes can have the same ULID (see Retries and duplicates).
-        if (aggregateType !== 'UserAggregateRoot') {
-            return;
-        }
-
-        await env.DB.prepare('DELETE FROM users WHERE ulid = ?').bind(aggregateUlid).run();
-    }
 }
 ```
 
@@ -531,7 +503,6 @@ Members of a consumer:
 |---|---|
 | `handle(event)` | Gets one event. It can be sync or async. The library waits for it before the next call. |
 | `handleAll(events)` | Optional. Gets all events of a batch in one call, as a frozen array. Then the library does not call `handle()`. Use it for a batch write, for example `env.DB.batch()`. If the call throws an error, the library gives the same events again, one event for each call, to find the failed event. This search makes up to one more call for each event, and its time counts toward the 60 seconds of one batch. If each call with one event succeeds, there is no error. Thus make sure that `handleAll()` also works for a full batch. |
-| `forget(aggregateUlid, aggregateType)` | `forget()` of an aggregate calls this method. Erase the data of the aggregate here. `aggregateType` is the class name. |
 | `static replay` | `false`: `replay()` does not run this consumer, for example a consumer that sends emails. The default is `true`. |
 
 The library delivers in consumer-major order. The first consumer gets all events of a batch, then the next consumer gets them. A batch is the new events of one `save()`, or one page of stored events. A page has 100 events at most.
@@ -632,13 +603,8 @@ export default {
                 }
 
                 message.ack();
-            } catch (error) {
-                // forget() erased the order. There is nothing to send.
-                if (error.code === 'AGGREGATE_FORGOTTEN') {
-                    message.ack();
-                } else {
-                    message.retry();
-                }
+            } catch {
+                message.retry();
             }
         }
     },
@@ -647,7 +613,7 @@ export default {
 
 `notifyWarehouse()` is your own code. Rules for this recipe:
 
-- Send only IDs, not the payload. One queue message can have 128 KB at most, but a payload can have 1,900,000 bytes. Also, the queue then keeps no personal data after `forget()`.
+- Send only IDs, not the payload. One queue message can have 128 KB at most, but a payload can have 1,900,000 bytes. Also, the queue then keeps no personal data from the payload.
 - The queue gives a message at least once, and the library also gives an event at least once. Thus the slow work needs an idempotency key, for example `eventUlid`.
 - If the queue fails, the delivery of the aggregate stops at the failed event of `ForwardOrders`. The next `save()` of the aggregate, or `redeliver()`, gives the events from that event again to all consumers (see [After a consumer error](#after-a-consumer-error)).
 - After `max_retries` tries, Cloudflare moves the message to the dead letter queue. Without a dead letter queue, Cloudflare deletes the message, and the library does not send the event again. Thus give each queue a dead letter queue, and examine its messages.
@@ -723,11 +689,8 @@ export async function activate(userUlid) {
             return new Response(null, { status: 202 });
         }
 
-        switch (error.code) {
-            case 'AGGREGATE_TYPE_MISMATCH':
-                return new Response('Not found', { status: 404 });
-            case 'AGGREGATE_FORGOTTEN':
-                return new Response('Gone', { status: 410 });
+        if (error.code === 'AGGREGATE_TYPE_MISMATCH') {
+            return new Response('Not found', { status: 404 });
         }
 
         throw error;
@@ -960,8 +923,8 @@ export default class OpenInvoice extends EventConsumer {
             // One event, one invoice: the second run uses the same ULID.
             await InvoiceAggregateRoot.start(event.meta.eventUlid).open(event.meta.aggregateUlid, event.total).save();
         } catch (error) {
-            // An earlier run stored the invoice already, or forget() erased it after that run.
-            if (error instanceof ConcurrencyError || error.code === 'AGGREGATE_FORGOTTEN') {
+            // An earlier run stored the invoice already.
+            if (error instanceof ConcurrencyError) {
                 return;
             }
 
@@ -978,7 +941,6 @@ export default class OpenInvoice extends EventConsumer {
 ```
 
 - The second run gets a `ConcurrencyError`, because the ULID has events already. The reactor then does nothing.
-- After `forget()` of the invoice, the next run gets an error with the code `AGGREGATE_FORGOTTEN`. This also means that an earlier run made the invoice. Without this check, each redelivery of the order event fails.
 - Catch the `ConsumerError` of the new aggregate. Else the reactor fails for the order event, and the delivery of this order stops for all consumers.
 - Set `static replay = false`. Then `replay()` does not run the reactor. Without it, `replay()` makes an invoice for each old order without an invoice, for example for the orders from before the reactor.
 - Use the ULID of an event for one new aggregate only. A second aggregate can also need the same event. Then let a second reactor react to an event of the first new aggregate, for example `InvoiceOpened`. The second reactor uses the ULID of that event.
@@ -1002,10 +964,6 @@ export async function createUser(request) {
     try {
         await UserAggregateRoot.start(ulid).create(email).save();
     } catch (error) {
-        if (error.code === 'AGGREGATE_FORGOTTEN') {
-            return new Response('Gone', { status: 410 });
-        }
-
         if (!(error instanceof ConcurrencyError)) {
             throw error;
         }
@@ -1032,7 +990,7 @@ The client sends the ULID in capital letters. `isUlid()` accepts only this form:
 
 Handle a `ConsumerError` as in [Use](#use). With this rule, a client can also send the request again after a `ConsumerError`.
 
-The check finds an aggregate of another class only in the same event store instance. A client can also send the ULID of an aggregate in another instance, for example of a class with `static storeName = null`. Then two aggregates have the same ULID. Thus a consumer must erase only the data of its own aggregate type in `forget()`, as `UserProjection` does (see [Consumers](#consumers)).
+The check finds an aggregate of another class only in the same event store instance. A client can also send the ULID of an aggregate in another instance, for example of a class with `static storeName = null`. Then two aggregates have the same ULID.
 
 ### Lost updates
 
@@ -1152,7 +1110,7 @@ export async function replaySignups(url) {
 If a consumer throws an error, `replay()` throws a `ConsumerError` with `resumeAfter` and `sequence`. All consumers have the events up to `resumeAfter`. `sequence` is the sequence number of the failed event. Repair the cause. Then call `replay()` with `after: error.resumeAfter`. In `replay()`, the first consumer error stops the replay, and the later consumers do not get the page.
 
 - `replay()` gives the events in pages of up to 1,000 events, in consumer-major order for each page.
-- It runs the upcasters. It does not give the events of forgotten aggregates.
+- It runs the upcasters.
 - In `replay()`, `event.meta.aggregateType` is the stored aggregate type. For a class with `formerNames`, it can be a former name.
 - A consumer with `static replay = false` does not run. If `consumers` has such a class, `replay()` throws an error.
 - `replay()` reads one instance. For a read model with the events of more instances, call `replay()` for each instance.
@@ -1218,13 +1176,13 @@ const order = await OrderAggregateRoot.store(`tenant-${tenantId}`).load(orderUli
 await order.place(items).save();
 ```
 
-`store(name)` returns an object with `load()`, `history()`, `start()`, `forget()`, and `redeliver()`. `save()` uses the same instance as `load()` or `start()`. Give the same name for an aggregate each time. With a different name, the aggregate looks empty.
+`store(name)` returns an object with `load()`, `history()`, `start()`, and `redeliver()`. `save()` uses the same instance as `load()` or `start()`. Give the same name for an aggregate each time. With a different name, the aggregate looks empty.
 
 `event.meta.store` has the name of the instance of each event. A consumer can use it to find the same instance, for example the instance of a tenant: `InvoiceAggregateRoot.store(event.meta.store)`. For a class with `static storeName = null` and one instance for each aggregate, `event.meta.store` can be the ULID of the aggregate. Do not give this value to `store()` of another class. Else the aggregate of that class goes into the instance of the first aggregate.
 
 The library selects the instance in this order: the name of `store(name)`, then `static storeName`, then the `store` of `setupDurableEvents()`. Call `setupDurableEvents()` one time, at the start of the module, as in [Setup](#setup). For an instance for each request, for example for each tenant, use `store(name)`, not a new `setupDurableEvents()`.
 
-For a class that must always get a name from your code, set `static storeName = null`. Then `load()`, `start()`, `forget()`, and `redeliver()` without `store(name)` throw an error with the code `USAGE`. For example, one instance for each chat:
+For a class that must always get a name from your code, set `static storeName = null`. Then `load()`, `start()`, and `redeliver()` without `store(name)` throw an error with the code `USAGE`. For example, one instance for each chat:
 
 ```js
 export default class ChatAggregateRoot extends AggregateRoot {
@@ -1266,7 +1224,6 @@ Each error that the library makes is a `DurableEventsError` with a `code`. Use t
 | `CONSUMER_FAILED` | A `ConsumerError`. A consumer threw an error. The events are stored. | Do not run the command again. Log `error.toJSON()`. The action depends on the function that threw (see below). For an event that always fails, see [Poison events](#poison-events). |
 | `INVALID_ULID` | The ULID is not valid. | For a ULID from a request, use `isUlid()` before `load()`. Return 404 for a ULID that is not valid. |
 | `AGGREGATE_TYPE_MISMATCH` | The ULID belongs to an aggregate of another class. | Return 404. Make sure that the code uses the correct class. |
-| `AGGREGATE_FORGOTTEN` | `forget()` erased the aggregate. | Return 404 or 410. |
 | `PAYLOAD_TOO_LARGE` | The payload and the metadata of an event have more than 1,900,000 bytes together. `recordThat()` throws, and the aggregate does not change. | Make the payload smaller. For example, keep a large file in R2. Put only its key in the event. |
 | `UNKNOWN_EVENT` | This code cannot read a stored event. There is no class for its name, or its schema version is higher than the version of the class. Usually the event comes from newer code. | Deploy the newer code. Do not remove event classes or upcasters. |
 | `USAGE` | An error in the code, in the configuration, or in the stored data. | Correct the cause. A retry does not repair it. |
@@ -1277,12 +1234,12 @@ Each error that the library makes is a `DurableEventsError` with a `code`. Use t
 
 | Field | Description |
 |---|---|
-| `consumer` | The class name of the consumer that failed. If more than one failed, the consumer whose failed event is the earliest. For the same event, or in `forget()`, the first of these consumers. |
+| `consumer` | The class name of the consumer that failed. If more than one failed, the consumer whose failed event is the earliest. For the same event, the first of these consumers. |
 | `aggregateUlid` | The ULID of the aggregate. |
 | `event` | The event at which the consumer failed. |
 | `events` | The events of the failed call: the failed event. |
 | `failures` | One `{ consumer, cause, event }` item for each consumer that failed. |
-| `undelivered` | The metadata (`eventUlid`, `type`, `aggregateType`, `aggregateUlid`, `store`, `version`) of the events that the next delivery gives again to all consumers. It starts at the earliest failed event. From `replay()` and `forget()`, it is empty. |
+| `undelivered` | The metadata (`eventUlid`, `type`, `aggregateType`, `aggregateUlid`, `store`, `version`) of the events that the next delivery gives again to all consumers. It starts at the earliest failed event. From `replay()`, it is empty. |
 | `resumeAfter` | From `replay()`: all consumers have the events up to this sequence number, thus call `replay()` with `after: error.resumeAfter`. |
 | `sequence` | From `replay()`: the sequence number of the failed event. |
 | `cause` | The original error. |
@@ -1294,7 +1251,6 @@ After a `ConsumerError` from `save()`, do not run the command again. The events 
 
 A `ConsumerError` from another function needs another action:
 
-- From `forget()`: repair the consumer, then call `forget()` again.
 - From `replay()`: repair the cause, then call `replay()` with `after: error.resumeAfter`.
 - From `redeliver()` in its `errors`: as from `save()`.
 
@@ -1313,7 +1269,7 @@ The Worker can stop at start-up with the error "the build tool changed the class
 
 On the Workers Free plan, Durable Objects can write 100,000 rows each day, and keep 5 GB in total (1 GB for each instance). After the daily limit, writes fail until 00:00 UTC.
 
-With consumers, one `save()` of one event writes 4 rows: 2 for the event and its index, and 2 for the delivery row. Each more event in the same `save()` writes 2 rows. The first `save()` in a new instance writes 7 rows more, for the tables. Thus the Free plan allows approximately 25,000 events each day, with one event for each `save()`.
+With consumers, one `save()` of one event writes 4 rows: 2 for the event and its index, and 2 for the delivery row. Each more event in the same `save()` writes 2 rows. The first `save()` in a new instance writes 5 rows more, for the tables. Thus the Free plan allows approximately 25,000 events each day, with one event for each `save()`.
 
 After a failure, the event store writes more rows:
 

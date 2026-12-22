@@ -23,6 +23,10 @@
 > - The `replay()` filters are removed. `replay()` has only the options `consumers`, `store`, `binding`, `after`, and `limit`.
 > - The catch-up for each consumer is removed. If a consumer fails, the delivery stops for all consumers. The next `save()` or `redeliver()` gives the events again to all consumers.
 > - The errors for `static independent` and `static defaultStore` are removed. The library ignores these fields.
+>
+> The unreleased version after 0.5.0 changes one more decision:
+>
+> - `forget()` is removed, also the consumer method `forget()` and the table `forgotten`. The library cannot change or erase a stored event. The project that uses the library decides how it handles personal data.
 
 Status: approved. Version 0.3.0 of the library in `src/` implements this plan, with the changes of section 13. Section 12 shows the decisions, and section 13 shows what is implemented.
 
@@ -779,7 +783,7 @@ CREATE TABLE IF NOT EXISTS events (
 | `UNIQUE (aggregate_ulid, version)` | Makes `load()` fast: SQLite reads only the rows of one aggregate. It also stops two events with the same version. |
 | `event_ulid` | Has no index. A ULID is unique, and each index adds one written row for each event. |
 | `payload` | JSON text. SQLite JSON functions, for example `json_extract()`, can read it in a manual query. |
-| `metadata` | JSON text of `meta.custom`, apart from the payload. NULL for an event without metadata. `forget()` sets it to NULL. |
+| `metadata` | JSON text of `meta.custom`, apart from the payload. NULL for an event without metadata. |
 
 ### 8.4 Durable Object class
 
@@ -848,7 +852,7 @@ Thus:
 
 Durable Object SQLite does not allow `PRAGMA user_version`. The test gave `not authorized: SQLITE_AUTH`.
 
-Versions 0.2 and 0.3 changed the tables of older versions at the first call: they added a missing column or table. The library had no users yet. Thus, after version 0.3.0, the library removed this code. The event store makes its three tables in one transaction at its first write, and it does not change older tables.
+Versions 0.2 and 0.3 changed the tables of older versions at the first call: they added a missing column or table. The library had no users yet. Thus, after version 0.3.0, the library removed this code. The event store makes its two tables in one transaction at its first write, and it does not change older tables.
 
 If the schema changes after the first users, a small migrations table must keep the schema version. The Cloudflare documentation recommends such a table.
 
@@ -974,6 +978,10 @@ Implemented in version 0.5.0:
 - `listBehind()` lists the stopped deliveries. `skip()` skips the failed event for all consumers.
 - The removal of `rebuild()`, the `replay()` filters, and the catch-up for each consumer.
 - The removal of the errors for `static independent` and `static defaultStore`.
+
+Implemented after version 0.5.0 (not released):
+
+- The removal of `forget()`, the consumer method `forget()`, and the table `forgotten`. The library must not erase stored events. The project that uses the library decides how it handles personal data. Thus the statement of section 10, item 5, is correct again.
 
 Not implemented:
 

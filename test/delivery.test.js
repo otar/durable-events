@@ -53,8 +53,6 @@ describe('A reactor that makes a new aggregate (README: Retries and duplicates)'
                 } catch (error) {
                     if (error instanceof ConcurrencyError) {
                         runs.push('made already');
-                    } else if (error.code === 'AGGREGATE_FORGOTTEN') {
-                        runs.push('forgotten');
                     } else {
                         throw error;
                     }
@@ -82,10 +80,9 @@ describe('A reactor that makes a new aggregate (README: Retries and duplicates)'
         expect(runs).toEqual(['made', 'made already']);
         expect((await NoteAggregateRoot.history(created.meta.eventUlid)).map((event) => event.text)).toEqual(['Welcome']);
 
-        // After forget() of the new aggregate, the event again is also done, and replay() does not stop.
-        await NoteAggregateRoot.forget(created.meta.eventUlid);
+        // replay() gives the event again. The new aggregate exists already, and replay() does not stop.
         expect(await replay({ store, consumers: [WelcomeReactor] })).toMatchObject({ events: 1 });
-        expect(runs).toEqual(['made', 'made already', 'forgotten']);
+        expect(runs).toEqual(['made', 'made already', 'made already']);
     });
 });
 
@@ -273,93 +270,6 @@ describe('redeliver()', () => {
 
         expect(await NoteAggregateRoot.store(store).redeliver(noteUlid)).toBe(1);
         expect(seen).toEqual(['Projection NoteAdded@1']);
-    });
-});
-
-describe('forget() during a delivery', () => {
-    it('stops the delivery in this isolate: the later consumers do not get the events', async () => {
-        const log = [];
-
-        class Forgetter extends EventConsumer {
-            async handle(event) {
-                log.push(`Forgetter ${event.meta.type}@${event.meta.version}`);
-
-                if (event instanceof UserCreated) {
-                    await UserAggregateRoot.forget(event.meta.aggregateUlid);
-                }
-            }
-        }
-
-        class ReadModel extends EventConsumer {
-            handle(event) {
-                log.push(`ReadModel ${event.meta.type}@${event.meta.version} ${event.email}`);
-            }
-
-            forget() {
-                log.push('ReadModel forget');
-            }
-        }
-
-        setupDurableEvents({ events, consumers: [Forgetter, ReadModel] });
-        const user = UserAggregateRoot.start();
-        await user.create('secret@example.com', 'hash').markActive().save();
-
-        expect(log).toEqual(['Forgetter UserCreated@1', 'ReadModel forget']);
-        expect((await deliveryRows('global')).filter((row) => row.aggregate_ulid === user.ulid)).toEqual([]);
-        await expect(UserAggregateRoot.load(user.ulid)).rejects.toMatchObject({ code: 'AGGREGATE_FORGOTTEN' });
-    });
-
-    it('waits for a delivery in another request, then calls forget() of the consumers', async () => {
-        const log = [];
-
-        class ReadModel extends EventConsumer {
-            forget() {
-                log.push('forget');
-            }
-        }
-
-        setupDurableEvents({ events, consumers: [ReadModel] });
-        const userUlid = ulid();
-        const store = env.EVENT_STORE.getByName('global');
-
-        // Another request stored the event, and it delivers the event now: it holds the lease.
-        await store.append('UserAggregateRoot', userUlid, 0, [
-            storedEvent(1, 'UserCreated', { email: 'otar@example.com', passwordHash: 'hash' }),
-        ], { token: 'other-request' });
-
-        let done = false;
-        const forgetting = UserAggregateRoot.forget(userUlid).then((count) => {
-            done = true;
-            return count;
-        });
-
-        await scheduler.wait(600);
-        expect(done).toBe(false);
-        expect(log).toEqual([]);
-
-        // The other request ends its delivery round. Its ack() finds the aggregate forgotten.
-        expect(await store.ack(userUlid, 'other-request', 1)).toEqual({ owned: false, rows: [] });
-        expect(await forgetting).toBe(1);
-        expect(log).toEqual(['forget']);
-        expect((await deliveryRows('global')).filter((row) => row.aggregate_ulid === userUlid)).toEqual([]);
-    });
-
-    it('reports a failed forget() of a consumer with no event', async () => {
-        class BrokenEraser extends EventConsumer {
-            forget() {
-                throw new Error('The read model is down.');
-            }
-        }
-
-        setupDurableEvents({ events, consumers: [BrokenEraser, Projection] });
-        const user = UserAggregateRoot.start();
-        await user.create('otar@example.com', 'hash').save();
-
-        const error = await UserAggregateRoot.forget(user.ulid).catch((caught) => caught);
-        expect(error).toBeInstanceOf(ConsumerError);
-        expect(error.event).toBeNull();
-        expect(error.failures[0].event).toBeNull();
-        expect(error.toJSON().failures[0]).toMatchObject({ consumer: 'BrokenEraser', event: null });
     });
 });
 
@@ -709,32 +619,6 @@ describe('handleAll()', () => {
         expect(error.event.meta.version).toBe(2);
         expect(error.events.map((event) => event.meta.version)).toEqual([2]);
         expect(batches).toEqual([[1, 2], [1], [2]]);
-    });
-
-    it('keeps the error of the batch when forget() erases the aggregate during the call', async () => {
-        // The second consumer cannot erase its data. The ConsumerError of forget() is the signal to call forget() again.
-        class Audit extends EventConsumer {
-            forget() {
-                throw new Error('Audit cannot erase the data.');
-            }
-        }
-
-        class EraseAll extends EventConsumer {
-            async handleAll(events) {
-                if (events.some((event) => event.meta.type === 'UserMarkedActive')) {
-                    await UserAggregateRoot.forget(events[0].meta.aggregateUlid);
-                }
-            }
-        }
-
-        setupDurableEvents({ events, consumers: [EraseAll, Audit] });
-        const error = await UserAggregateRoot.start().create('otar@example.com', 'hash').markActive().save().catch((caught) => caught);
-
-        expect(error).toBeInstanceOf(ConsumerError);
-        expect(error.consumer).toBe('EraseAll');
-        expect(error.cause).toBeInstanceOf(ConsumerError);
-        expect(error.cause.consumer).toBe('Audit');
-        expect(error.events.map((event) => event.meta.version)).toEqual([1, 2]);
     });
 
     it('has all events when each call with one event succeeds after a failed call', async () => {
